@@ -1,0 +1,203 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Jarvis Orb</title>
+<style>
+html,body{margin:0;height:100%;background:#050507;overflow:hidden;cursor:none}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#cap{position:fixed;left:0;right:0;bottom:11%;text-align:center;color:#e11d2e;font:300 18px 'Segoe UI',system-ui,sans-serif;letter-spacing:.12em;opacity:0;transition:opacity .4s;text-shadow:0 0 12px #e11d2e55}
+#lbl{position:fixed;left:0;right:0;bottom:6%;text-align:center;color:#ff5a68;font:600 13px 'Segoe UI',system-ui,sans-serif;letter-spacing:.3em;text-transform:uppercase;opacity:.9}
+</style></head>
+<body><canvas id="c"></canvas><div id="cap"></div><div id="lbl"></div>
+<script>
+var cv=document.getElementById('c'),x=cv.getContext('2d'),cap=document.getElementById('cap'),lbl=document.getElementById('lbl');
+var W,H,dpr=1;function rs(){W=cv.width=innerWidth;H=cv.height=innerHeight}addEventListener('resize',rs);rs();
+var N=420,P=[];for(var i=0;i<N;i++)P.push({u:Math.random()*2-1,a:Math.random()*6.2832});
+var LABEL={connecting:'Connecting',listening:'Listening',speaking:'Speaking',thinking:'Working',idle:'Idle'};
+var st={state:'connecting',level:0,muted:false,caption:''},lv=0,t=0,dim=1,shown='';
+function status(){var name=st.muted?'Muted':(LABEL[st.state]||'Idle');if(name!==shown){shown=name;lbl.textContent=name}}
+function poll(){fetch('/state',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){if(window.liveSync)liveSync(j);st=j;status()}).catch(function(){st={state:'connecting',level:0,muted:st.muted,caption:''};status()})}
+function post(p,b){fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(poll).catch(function(){})}
+// Keys work while the orb window has focus. Ctrl+A starts the call; Ctrl+Z ends it (hang up, not mute).
+addEventListener('keydown',function(e){
+  if(!e.ctrlKey||e.altKey||e.metaKey||e.shiftKey)return;
+  var k=(e.key||'').toLowerCase();
+  if(k==='a'){e.preventDefault();post('/call',{})}
+  else if(k==='z'){e.preventDefault();post('/hangup',{})}
+});
+setInterval(poll,100);poll();
+var last=0;
+function f(ts){requestAnimationFrame(f);if(ts-last<33)return;last=ts;t+=.012;
+var s=st.state,sp={connecting:.3,idle:.5,listening:1.1,thinking:2.6,speaking:1}[s]||.5;
+lv+=((st.level||0)-lv)*.35;dim+=((st.muted?.25:s==='connecting'?.55:1)-dim)*.08;
+var R=Math.min(W,H)*.17,cx=W/2,cy=H/2,pulse=1+(s==='speaking'?lv*.28:s==='listening'?.05*Math.sin(t*6):s==='connecting'?.04*Math.sin(t*3):.025*Math.sin(t*2));
+x.clearRect(0,0,W,H);x.globalAlpha=dim;
+var g=x.createRadialGradient(cx,cy,R*.05,cx,cy,R*2.2);g.addColorStop(0,'rgba(225,29,46,'+(.38+lv*.4)+')');g.addColorStop(1,'rgba(225,29,46,0)');x.fillStyle=g;x.fillRect(0,0,W,H);
+for(var i=0;i<N;i++){var p=P[i],r=Math.sqrt(1-p.u*p.u),a=p.a+t*sp,X=Math.cos(a)*r,Z=Math.sin(a)*r;
+var j=s==='thinking'?1+.06*Math.sin(t*9+i):1;
+x.fillStyle='rgba(255,'+(80+Z*70|0)+',95,'+(.3+Z*.4)+')';x.fillRect(cx+X*R*pulse*j,cy+p.u*R*pulse*j,2.2,2.2)}
+x.strokeStyle='rgba(225,29,46,.55)';x.lineWidth=2;x.setLineDash([10,14]);x.beginPath();x.arc(cx,cy,R*1.28,t*(s==='thinking'?3:.6),t*(s==='thinking'?3:.6)+6.2832);x.stroke();
+x.setLineDash([]);x.strokeStyle='rgba(225,29,46,.25)';x.beginPath();x.arc(cx,cy,R*1.45,0,6.2832);x.stroke();
+x.fillStyle='#fff';x.beginPath();x.arc(cx,cy,3+lv*6,0,6.2832);x.fill();
+x.globalAlpha=1;cap.textContent=st.caption||'';cap.style.opacity=st.caption?'.8':'0'}
+requestAnimationFrame(f);
+</script>
+<script>
+// Live call on Gemini Live, after OpenMausBot's: this page holds Gemini's WebSocket, the microphone and the voice.
+// jarvis.py gives it a single-use token (never the key) and does the work when Gemini calls `delegate`.
+(function(){
+var IDLE_MS=90000;  // nobody spoke and nothing is being worked on for this long: hang up, so the microphone is not left open
+var WORKLET='registerProcessor("jarvis-mic",class extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}});';
+var JSONH={'Content-Type':'application/json'};
+var on=false,waitOff=false,gen=0,ws=null,ready=false,sess=null,handle=null,epoch=0,retries=0,greet=null;
+var micCtx=null,outCtx=null,analyser=null,stream=null,node=null,playing=new Set(),nextAt=0;
+var pcm=new Int16Array(1600),filled=0,scope=new Uint8Array(256);
+var mode='connecting',level=0,heard='',heardDone=false,said='',saidDone=false,speaking=false,turnDone=true;
+var pending=0,muted=false,lastActive=0,hangAfter=false,outbox=[],cancelled=new Set(),timer=null;
+
+// Called with every /state answer: starts and ends the call as jarvis.py says, and shows the call on the orb.
+window.liveSync=function(j){
+  if(!j.live)waitOff=false;
+  if(j.live&&!on&&!waitOff)start(j.live_text||'');
+  if(!j.live&&on)stop();
+  if(!on)return;
+  if(j.muted&&!muted)send({realtimeInput:{audioStreamEnd:true}});
+  muted=!!j.muted;
+  j.state=mode==='connecting'?'connecting':speaking?'speaking':pending?'thinking':'listening';
+  j.level=speaking?level:0;j.caption=(speaking?said:heard).slice(-140);
+};
+
+function post(path,body){return fetch(path,{method:'POST',headers:JSONH,body:JSON.stringify(body||{})})}
+function active(){lastActive=Date.now()}
+function b64(buf){return btoa(String.fromCharCode.apply(null,new Uint8Array(buf)))}
+
+async function start(text){
+  var g=++gen;on=true;mode='connecting';heard=said='';pending=0;handle=null;retries=0;outbox=[];cancelled.clear();
+  hangAfter=false;speaking=false;turnDone=true;filled=0;active();
+  greet=text||'[Jarvis] The call has just connected. Greet the user in one short sentence.';
+  try{
+    var mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    if(g!==gen)return mic.getTracks().forEach(function(t){t.stop()});
+    stream=mic;micCtx=new AudioContext({sampleRate:16000});outCtx=new AudioContext();
+    analyser=outCtx.createAnalyser();analyser.fftSize=256;analyser.connect(outCtx.destination);
+    var url=URL.createObjectURL(new Blob([WORKLET],{type:'application/javascript'}));
+    await micCtx.audioWorklet.addModule(url);URL.revokeObjectURL(url);
+    if(g!==gen)return;
+    await micCtx.resume();await outCtx.resume();
+    if(g!==gen)return;
+    node=new AudioWorkletNode(micCtx,'jarvis-mic');node.port.onmessage=function(e){onMic(e.data)};
+    micCtx.createMediaStreamSource(stream).connect(node);
+    timer=setInterval(function(){if(!pending&&!speaking&&Date.now()-lastActive>IDLE_MS)endSelf()},1000);
+    await connect(true);
+  }catch(e){if(g===gen)fail(e)}
+}
+
+// fresh: a new token and a new Gemini session. Otherwise the session goes on over a new connection (Gemini ends each after about 10 minutes).
+async function connect(fresh){
+  var g=gen;
+  if(fresh){
+    var r=await post('/live/token');
+    if(!r.ok)throw new Error('token '+r.status);
+    sess=await r.json();handle=null;epoch++;
+  }
+  if(g!==gen)return;
+  var s=new WebSocket(sess.ws_url+'?access_token='+encodeURIComponent(sess.token)),up=false;
+  s.binaryType='arraybuffer';ws=s;
+  s.onopen=function(){s.send(JSON.stringify({setup:{model:sess.model,sessionResumption:handle?{handle:handle}:{}}}))};
+  s.onmessage=function(e){
+    var m;try{m=JSON.parse(typeof e.data==='string'?e.data:new TextDecoder().decode(e.data))}catch(x){return}
+    if(m.setupComplete!==undefined&&!up){
+      up=true;ready=true;retries=0;mode='listening';
+      if(greet){outbox.unshift({clientContent:{turns:[{role:'user',parts:[{text:greet}]}],turnComplete:true}});greet=null}
+      return flush();
+    }
+    onMessage(m);
+  };
+  s.onclose=function(){
+    if(ws!==s||g!==gen)return;
+    ws=null;ready=false;
+    if(++retries>3)return fail('the line was lost');
+    connect(!(up&&handle)).catch(function(e){if(g===gen)fail(e)});
+  };
+}
+
+function onMessage(m){
+  var c=m.serverContent;
+  if(c){
+    var h=c.inputTranscription&&c.inputTranscription.text;
+    if(h){if(heardDone){heard='';heardDone=false}heard+=h;active()}
+    ((c.modelTurn&&c.modelTurn.parts)||[]).forEach(function(p){
+      var d=p.inlineData;
+      if(!d||!d.data||String(d.mimeType).indexOf('audio/')!==0)return;
+      heardDone=true;turnDone=false;speaking=true;active();play(d.data);
+    });
+    var o=c.outputTranscription&&c.outputTranscription.text;
+    if(o){if(saidDone){said='';saidDone=false}said+=o}
+    if(c.interrupted){hush();saidDone=true;turnDone=true;idle()}  // the user talked over Jarvis
+    if(c.turnComplete){heardDone=true;saidDone=true;turnDone=true;if(!playing.size)idle()}
+  }
+  ((m.toolCallCancellation&&m.toolCallCancellation.ids)||[]).forEach(function(id){cancelled.add(id)});
+  ((m.toolCall&&m.toolCall.functionCalls)||[]).forEach(run);
+  var u=m.sessionResumptionUpdate;
+  if(u&&u.resumable&&u.newHandle)handle=u.newHandle;
+}
+
+function run(call){
+  var id=call.id||'',name=call.name||'',ep=epoch,g=gen;
+  function answer(text){
+    if(g!==gen||cancelled.has(id))return;
+    // A session started anew never saw this call, so its answer goes in as a note instead.
+    send2(ep===epoch?{toolResponse:{functionResponses:[{id:id,name:name,response:{result:text,scheduling:'WHEN_IDLE'}}]}}
+      :{clientContent:{turns:[{role:'user',parts:[{text:'[Jarvis] '+text}]}],turnComplete:true}});
+  }
+  if(name==='hang_up'){hangAfter=true;return setTimeout(function(){if(g===gen&&!speaking)endSelf()},1500)}  // lets the farewell play
+  if(name!=='delegate')return answer('There is no tool named '+name+'.');
+  pending++;active();
+  post('/live/delegate',{request:String((call.args||{}).request||heard)})
+    .then(function(r){return r.json()}).then(function(j){return j.result||'That did not work.'},function(){return 'I could not do that just now.'})
+    .then(function(text){if(g!==gen)return;pending--;active();answer(text)});
+}
+
+// Sent now, or kept for the next connection; a note waits until Jarvis stops speaking, since it would cut him off.
+function send2(m){outbox.push(m);flush()}
+function flush(){while(ready&&ws&&ws.readyState===1&&outbox.length&&!(speaking&&outbox[0].clientContent))ws.send(JSON.stringify(outbox.shift()))}
+function send(m){if(ready&&ws&&ws.readyState===1)ws.send(JSON.stringify(m))}
+
+function onMic(f){
+  for(var i=0;i<f.length;i++){
+    var v=Math.max(-1,Math.min(1,f[i]));pcm[filled++]=v<0?v*0x8000:v*0x7fff;
+    if(filled<pcm.length)continue;
+    filled=0;  // about 100 ms of 16 kHz audio per message
+    if(!muted)send({realtimeInput:{audio:{mimeType:'audio/pcm;rate=16000',data:b64(pcm.buffer)}}});
+    if(speaking&&analyser){analyser.getByteTimeDomainData(scope);var sum=0;for(var k=0;k<scope.length;k++)sum+=Math.abs(scope[k]-128);level=Math.min(1,sum/scope.length/22)}
+  }
+}
+
+function play(data){  // Gemini answers with 24 kHz 16-bit PCM
+  var bytes=Uint8Array.from(atob(data),function(ch){return ch.charCodeAt(0)}),view=new DataView(bytes.buffer),n=bytes.length>>1;
+  if(!n||!outCtx)return;
+  var buf=outCtx.createBuffer(1,n,24000),out=buf.getChannelData(0);
+  for(var i=0;i<n;i++)out[i]=view.getInt16(i*2,true)/0x8000;
+  var src=outCtx.createBufferSource();src.buffer=buf;src.connect(analyser);
+  nextAt=Math.max(nextAt,outCtx.currentTime);src.start(nextAt);nextAt+=buf.duration;
+  playing.add(src);src.onended=function(){playing.delete(src);if(!playing.size)idle()};
+}
+function hush(){playing.forEach(function(src){src.onended=null;try{src.stop()}catch(e){}});playing.clear();nextAt=0}
+function idle(){
+  if(!speaking||!turnDone)return;
+  speaking=false;level=0;active();flush();
+  if(hangAfter)endSelf();
+}
+
+function endSelf(){waitOff=true;post('/live/end').catch(function(){});stop()}
+function fail(e){console.error('live call',e);waitOff=true;post('/live/failed',{error:String(e&&e.message||e)}).catch(function(){});stop()}
+function stop(){
+  on=false;gen++;ready=false;speaking=false;level=0;
+  if(timer)clearInterval(timer);timer=null;
+  if(ws){try{ws.close(1000)}catch(e){}}ws=null;
+  hush();
+  if(node)node.disconnect();node=null;
+  if(stream)stream.getTracks().forEach(function(t){t.stop()});stream=null;
+  if(micCtx)micCtx.close().catch(function(){});if(outCtx)outCtx.close().catch(function(){});
+  micCtx=outCtx=analyser=null;
+}
+})();
+</script></body></html>

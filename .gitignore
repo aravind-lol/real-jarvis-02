@@ -1,0 +1,18 @@
+# Personal data and runtime state: never committed
+work/
+notes.txt
+*.wav
+*.bak*
+backup-*/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.log
+
+# Secrets
+*.key
+*.pem
+credentials*
+settings.json
+local_config.py
