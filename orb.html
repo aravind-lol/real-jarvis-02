@@ -41,17 +41,27 @@ x.globalAlpha=1;cap.textContent=st.caption||'';cap.style.opacity=st.caption?'.8'
 requestAnimationFrame(f);
 </script>
 <script>
-// Live call on Gemini Live, after OpenMausBot's: this page holds Gemini's WebSocket, the microphone and the voice.
-// jarvis.py gives it a single-use token (never the key) and does the work when Gemini calls `delegate`.
+// Live call on Gemini Live: a port of OpenMausBot's call client (Apache-2.0; src/lib/live-call-gemini.ts,
+// live-call-gemini-audio.ts and live-call-fish.ts). This page holds Gemini's WebSocket, the microphone and the voice.
+// jarvis.py gives it a single-use token (never the key), hears the call only through what this relays to
+// POST /live/relay, and answers the same way.
 (function(){
-var IDLE_MS=90000;  // nobody spoke and nothing is being worked on for this long: hang up, so the microphone is not left open
+var HEARD_QUIET_MS=400;         // Gemini can call a tool before it sends what it heard; the call waits this long after the last words
+var HEARD_WAIT_MS=2000;         // ...and this long at most, since a call can come without words
+var DELEGATE_ANSWER_MS=8000;    // how long a delegate call waits for jarvis.py's first word on it; later words arrive as updates
+var HOLD_WHILE_HEARD_MS=8000;   // words for the voice wait while the person is mid-sentence, but no longer than this
+var PREFIX='[Jarvis]';
+var MAX_RECONNECTS=12;          // Gemini ends each connection after about 10 minutes; the call goes on over a new one, this many times at most
 var WORKLET='registerProcessor("jarvis-mic",class extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}});';
 var JSONH={'Content-Type':'application/json'};
-var on=false,waitOff=false,gen=0,ws=null,ready=false,sess=null,handle=null,epoch=0,retries=0,greet=null;
+var on=false,waitOff=false,gen=0,ws=null,ready=false,sess=null,handle=null,epoch=0,retries=0,first='',joined=false,startedAt=0;
 var micCtx=null,outCtx=null,analyser=null,stream=null,node=null,playing=new Set(),nextAt=0;
 var pcm=new Int16Array(1600),filled=0,scope=new Uint8Array(256);
-var mode='connecting',level=0,heard='',heardDone=false,said='',saidDone=false,speaking=false,turnDone=true;
-var pending=0,muted=false,lastActive=0,hangAfter=false,outbox=[],cancelled=new Set(),timer=null;
+var connecting=true,level=0,muted=false,working=false;
+var heard='',heardAt=0,shownHeard='',heardThisTurn=false,said='',saidDone=false,speaking=false,spokeAt=0,turnDone=true;
+var heldCalls=[],heldQuiet=null,heldLimit=null,cancelled=new Set(),waiting={};
+var callsAfterHandle=new Set(),unknownCalls=new Set();  // tool calls a session resumed with an older handle has never seen
+var outbox=[],events=[],delivered=0,flushing=false,heldWords=[],holdTimer=null;
 
 // Called with every /state answer: starts and ends the call as jarvis.py says, and shows the call on the orb.
 window.liveSync=function(j){
@@ -60,19 +70,21 @@ window.liveSync=function(j){
   if(!j.live&&on)stop();
   if(!on)return;
   if(j.muted&&!muted)send({realtimeInput:{audioStreamEnd:true}});
+  if(!j.muted&&muted)filled=0;  // audio captured while muted that has not made a whole chunk is never sent
   muted=!!j.muted;
-  j.state=mode==='connecting'?'connecting':speaking?'speaking':pending?'thinking':'listening';
-  j.level=speaking?level:0;j.caption=(speaking?said:heard).slice(-140);
+  j.state=connecting?'connecting':speaking?'speaking':working?'thinking':'listening';
+  j.level=speaking?level:0;j.caption=(speaking?said:heard||shownHeard).slice(-140);
 };
 
 function post(path,body){return fetch(path,{method:'POST',headers:JSONH,body:JSON.stringify(body||{})})}
-function active(){lastActive=Date.now()}
+function now(){return Math.max(0,Date.now()-startedAt)}
 function b64(buf){return btoa(String.fromCharCode.apply(null,new Uint8Array(buf)))}
 
 async function start(text){
-  var g=++gen;on=true;mode='connecting';heard=said='';pending=0;handle=null;retries=0;outbox=[];cancelled.clear();
-  hangAfter=false;speaking=false;turnDone=true;filled=0;active();
-  greet=text||'[Jarvis] The call has just connected. Greet the user in one short sentence.';
+  var g=++gen;on=true;connecting=true;joined=false;first=text;startedAt=Date.now();
+  handle=null;retries=0;filled=0;working=false;speaking=false;turnDone=true;
+  heard=shownHeard=said='';heardThisTurn=false;heldCalls=[];cancelled.clear();waiting={};callsAfterHandle.clear();unknownCalls.clear();
+  outbox=[];events=[];delivered=0;heldWords=[];
   try{
     var mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
     if(g!==gen)return mic.getTracks().forEach(function(t){t.stop()});
@@ -85,7 +97,6 @@ async function start(text){
     if(g!==gen)return;
     node=new AudioWorkletNode(micCtx,'jarvis-mic');node.port.onmessage=function(e){onMic(e.data)};
     micCtx.createMediaStreamSource(stream).connect(node);
-    timer=setInterval(function(){if(!pending&&!speaking&&Date.now()-lastActive>IDLE_MS)endSelf()},1000);
     await connect(true);
   }catch(e){if(g===gen)fail(e)}
 }
@@ -96,7 +107,7 @@ async function connect(fresh){
   if(fresh){
     var r=await post('/live/token');
     if(!r.ok)throw new Error('token '+r.status);
-    sess=await r.json();handle=null;epoch++;
+    sess=await r.json();handle=null;epoch++;callsAfterHandle.clear();
   }
   if(g!==gen)return;
   var s=new WebSocket(sess.ws_url+'?access_token='+encodeURIComponent(sess.token)),up=false;
@@ -105,8 +116,13 @@ async function connect(fresh){
   s.onmessage=function(e){
     var m;try{m=JSON.parse(typeof e.data==='string'?e.data:new TextDecoder().decode(e.data))}catch(x){return}
     if(m.setupComplete!==undefined&&!up){
-      up=true;ready=true;retries=0;mode='listening';
-      if(greet){outbox.unshift({clientContent:{turns:[{role:'user',parts:[{text:greet}]}],turnComplete:true}});greet=null}
+      up=true;ready=true;connecting=false;
+      if(!joined){
+        joined=true;relay({type:'connected'});pollLoop(g);
+        // What was said with the wake word is the first request: jarvis.py hears it as said, and Gemini answers it.
+        if(first){shownHeard=first;relay({type:'heard',text:first.slice(0,2000),startMs:0,endMs:now()});
+          outbox.unshift({clientContent:{turns:[{role:'user',parts:[{text:first}]}],turnComplete:true}})}
+      }
       return flush();
     }
     onMessage(m);
@@ -114,8 +130,11 @@ async function connect(fresh){
   s.onclose=function(){
     if(ws!==s||g!==gen)return;
     ws=null;ready=false;
-    if(++retries>3)return fail('the line was lost');
-    connect(!(up&&handle)).catch(function(e){if(g===gen)fail(e)});
+    if(++retries>MAX_RECONNECTS)return fail('the line was lost');
+    var resume=!!(up&&handle);
+    // On resuming with a handle older than some tool calls, their answers reach Gemini as updates instead.
+    if(resume){callsAfterHandle.forEach(function(id){unknownCalls.add(id)});callsAfterHandle.clear()}
+    connect(!resume).catch(function(e){if(g===gen)fail(e)});
   };
 }
 
@@ -123,42 +142,150 @@ function onMessage(m){
   var c=m.serverContent;
   if(c){
     var h=c.inputTranscription&&c.inputTranscription.text;
-    if(h){if(heardDone){heard='';heardDone=false}heard+=h;active()}
+    if(h){
+      if(!heard)heardAt=now();
+      heard+=h;
+      if(heard.trim()&&!holdTimer)holdTimer=setTimeout(releaseHeld,HOLD_WHILE_HEARD_MS);
+      if(heldCalls.length)releaseWhenQuiet();
+    }
     ((c.modelTurn&&c.modelTurn.parts)||[]).forEach(function(p){
       var d=p.inlineData;
       if(!d||!d.data||String(d.mimeType).indexOf('audio/')!==0)return;
-      heardDone=true;turnDone=false;speaking=true;active();play(d.data);
+      finishHeardUnlessHeld();turnDone=false;play(d.data);
+      if(!speaking){speaking=true;spokeAt=now()}
     });
     var o=c.outputTranscription&&c.outputTranscription.text;
-    if(o){if(saidDone){said='';saidDone=false}said+=o}
-    if(c.interrupted){hush();saidDone=true;turnDone=true;idle()}  // the user talked over Jarvis
-    if(c.turnComplete){heardDone=true;saidDone=true;turnDone=true;if(!playing.size)idle()}
+    if(o){finishHeardUnlessHeld();if(saidDone){said='';saidDone=false}said+=o}
+    if(c.interrupted||c.turnComplete)saidDone=true;
+    if(c.interrupted){heardThisTurn=false;hush();turnDone=true;playbackIdle()}  // the user talked over Jarvis
+    if(c.turnComplete){finishHeardUnlessHeld();heardThisTurn=false;turnDone=true;if(!playing.size)playbackIdle()}
   }
-  ((m.toolCallCancellation&&m.toolCallCancellation.ids)||[]).forEach(function(id){cancelled.add(id)});
-  ((m.toolCall&&m.toolCall.functionCalls)||[]).forEach(run);
+  var gone=(m.toolCallCancellation&&m.toolCallCancellation.ids)||[];
+  if(gone.length){
+    gone.forEach(function(id){cancelled.add(id);callsAfterHandle.delete(id)});
+    heldCalls=heldCalls.filter(function(call){return !cancelled.has(call.id||'')});
+    if(!heldCalls.length)clearHeldTimers();
+  }
+  var calls=(m.toolCall&&m.toolCall.functionCalls)||[];
+  if(calls.length){
+    // jarvis.py reads the request from what it heard, so that goes first: Gemini may send the call before the words.
+    calls.forEach(function(call){callsAfterHandle.add(call.id||'')});
+    heldCalls=heldCalls.concat(calls);
+    if(heard||heardThisTurn)releaseWhenQuiet();
+    if(!heldLimit)heldLimit=setTimeout(releaseCalls,HEARD_WAIT_MS);
+  }
   var u=m.sessionResumptionUpdate;
-  if(u&&u.resumable&&u.newHandle)handle=u.newHandle;
+  if(u&&u.resumable&&u.newHandle){handle=u.newHandle;callsAfterHandle.clear()}
 }
 
-function run(call){
+function finishHeard(){
+  if(!heard)return;
+  var text=heard.trim().slice(0,2000);heard='';
+  if(text){shownHeard=text;relay({type:'heard',text:text,startMs:heardAt,endMs:Math.max(heardAt,now())})}
+  heardThisTurn=true;releaseHeld();
+}
+// The voice answering ends what the person said, but not while a tool call waits for it: the words can still come after.
+function finishHeardUnlessHeld(){if(!heldCalls.length)finishHeard()}
+function releaseWhenQuiet(){if(heldQuiet)clearTimeout(heldQuiet);heldQuiet=setTimeout(releaseCalls,HEARD_QUIET_MS)}
+function clearHeldTimers(){if(heldQuiet)clearTimeout(heldQuiet);if(heldLimit)clearTimeout(heldLimit);heldQuiet=heldLimit=null}
+function releaseCalls(){
+  if(!heldCalls.length)return;
+  var calls=heldCalls;heldCalls=[];clearHeldTimers();finishHeard();
+  heardThisTurn=false;  // the words heard go with these calls; a later call waits for its own
+  calls.forEach(runToolCall);
+}
+
+function runToolCall(call){
   var id=call.id||'',name=call.name||'',ep=epoch,g=gen;
-  function answer(text){
+  var answer=name==='delegate'?delegate(id):Promise.resolve('There is no tool named '+name+'.');
+  answer.then(function(text){
     if(g!==gen||cancelled.has(id))return;
-    // A session started anew never saw this call, so its answer goes in as a note instead.
-    send2(ep===epoch?{toolResponse:{functionResponses:[{id:id,name:name,response:{result:text,scheduling:'WHEN_IDLE'}}]}}
-      :{clientContent:{turns:[{role:'user',parts:[{text:'[Jarvis] '+text}]}],turnComplete:true}});
-  }
-  if(name==='hang_up'){hangAfter=true;return setTimeout(function(){if(g===gen&&!speaking)endSelf()},1500)}  // lets the farewell play
-  if(name!=='delegate')return answer('There is no tool named '+name+'.');
-  pending++;active();
-  post('/live/delegate',{request:String((call.args||{}).request||heard)})
-    .then(function(r){return r.json()}).then(function(j){return j.result||'That did not work.'},function(){return 'I could not do that just now.'})
-    .then(function(text){if(g!==gen)return;pending--;active();answer(text)});
+    send2({tool:{id:id,name:name,text:text,epoch:ep}});
+  });
 }
 
-// Sent now, or kept for the next connection; a note waits until Jarvis stops speaking, since it would cut him off.
+function delegate(callId){
+  var id=String(callId).replace(/[^\w.:-]/g,'').slice(0,120)||('d'+Date.now());
+  working=true;
+  var answer=new Promise(function(resolve){
+    var timer=setTimeout(function(){delete waiting[id];resolve(null)},DELEGATE_ANSWER_MS);
+    waiting[id]=function(content){clearTimeout(timer);resolve(content)};
+  });
+  relay({type:'delegate',id:id,atMs:now()});
+  return answer.then(function(content){return content||'I am working on it; the result will follow as an update.'});
+}
+
+// What this page reports to jarvis.py, in order; a retried batch carries its first one's number, so none is applied twice.
+function relay(event){
+  if(!on)return;
+  events.push(event);
+  if(!flushing){flushing=true;flushRelay(gen).then(function(){flushing=false})}
+}
+async function flushRelay(g){
+  while(events.length&&g===gen){
+    var batch=events.slice(0,20);
+    try{
+      var r=await post('/live/relay',{session:sess.session,events:batch,from:delivered});
+      if(!r.ok)throw new Error('relay '+r.status);
+      var answer=await r.json();
+      if(g!==gen)return;
+      delivered+=batch.length;events.splice(0,batch.length);apply(answer);
+    }catch(e){await new Promise(function(done){setTimeout(done,1000)})}
+  }
+}
+async function pollLoop(g){
+  var failures=0;
+  while(g===gen){
+    try{
+      var r=await post('/live/relay',{session:sess.session,wait:true});
+      if(!r.ok)throw new Error('relay '+r.status);
+      var answer=await r.json();
+      if(g!==gen)return;
+      failures=0;apply(answer);
+      if(answer.closed)return;
+    }catch(e){
+      // Unreachable, jarvis.py can neither answer nor end the call, so it is not left running on Gemini.
+      if(++failures>=5){if(g===gen){waitOff=true;stop()}return}
+      await new Promise(function(done){setTimeout(done,1000*failures)});
+    }
+  }
+}
+function apply(answer){
+  (answer.commands||[]).forEach(function(command){
+    if(!on)return;
+    if(command.type==='close'){waitOff=true;return stop()}
+    if(command.kind!=='thinking')working=false;
+    var waiter=command.delegationId&&waiting[command.delegationId];
+    if(waiter){delete waiting[command.delegationId];return waiter(command.content)}
+    // A status note is for the voice to know, not to read out.
+    if(command.kind==='thinking')tell(command.content,false);
+    else if(holdTimer)heldWords.push(command.content);
+    else tell(command.content,true);
+  });
+}
+// Without turnComplete the words join the context and Gemini does not answer them.
+function tell(text,aloud){send2({clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+text}]}],turnComplete:aloud}})}
+function releaseHeld(){
+  if(holdTimer)clearTimeout(holdTimer);holdTimer=null;
+  heldWords.splice(0).forEach(function(text){tell(text,true)});
+}
+
+// Sent now, or kept for the next connection; words for the voice wait until Jarvis stops speaking, since they would cut him off.
 function send2(m){outbox.push(m);flush()}
-function flush(){while(ready&&ws&&ws.readyState===1&&outbox.length&&!(speaking&&outbox[0].clientContent))ws.send(JSON.stringify(outbox.shift()))}
+// A session that never saw a tool call (started anew, or resumed from before it) takes its answer as an update instead.
+function wire(m){
+  var t=m.tool;
+  if(!t)return m;
+  return t.epoch===epoch&&!unknownCalls.has(t.id)?{toolResponse:{functionResponses:[{id:t.id,name:t.name,response:{result:t.text,scheduling:'WHEN_IDLE'}}]}}
+    :{clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+t.text}]}],turnComplete:true}};
+}
+function flush(){
+  while(ready&&ws&&ws.readyState===1&&outbox.length){
+    var m=wire(outbox[0]);
+    if(speaking&&m.clientContent)return;
+    outbox.shift();ws.send(JSON.stringify(m));
+  }
+}
 function send(m){if(ready&&ws&&ws.readyState===1)ws.send(JSON.stringify(m))}
 
 function onMic(f){
@@ -178,20 +305,21 @@ function play(data){  // Gemini answers with 24 kHz 16-bit PCM
   for(var i=0;i<n;i++)out[i]=view.getInt16(i*2,true)/0x8000;
   var src=outCtx.createBufferSource();src.buffer=buf;src.connect(analyser);
   nextAt=Math.max(nextAt,outCtx.currentTime);src.start(nextAt);nextAt+=buf.duration;
-  playing.add(src);src.onended=function(){playing.delete(src);if(!playing.size)idle()};
+  playing.add(src);src.onended=function(){playing.delete(src);if(!playing.size)playbackIdle()};
 }
 function hush(){playing.forEach(function(src){src.onended=null;try{src.stop()}catch(e){}});playing.clear();nextAt=0}
-function idle(){
+function playbackIdle(){
   if(!speaking||!turnDone)return;
-  speaking=false;level=0;active();flush();
-  if(hangAfter)endSelf();
+  speaking=false;level=0;
+  relay({type:'spoke',startMs:spokeAt,endMs:now()});
+  flush();
 }
 
-function endSelf(){waitOff=true;post('/live/end').catch(function(){});stop()}
 function fail(e){console.error('live call',e);waitOff=true;post('/live/failed',{error:String(e&&e.message||e)}).catch(function(){});stop()}
 function stop(){
-  on=false;gen++;ready=false;speaking=false;level=0;
-  if(timer)clearInterval(timer);timer=null;
+  on=false;gen++;ready=false;speaking=false;working=false;level=0;
+  clearHeldTimers();if(holdTimer)clearTimeout(holdTimer);holdTimer=null;
+  Object.keys(waiting).forEach(function(id){waiting[id](null)});waiting={};
   if(ws){try{ws.close(1000)}catch(e){}}ws=null;
   hush();
   if(node)node.disconnect();node=null;

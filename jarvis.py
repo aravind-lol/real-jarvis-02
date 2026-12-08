@@ -442,6 +442,9 @@ def handle(text, spoken=True):
 
 
 # ---------------------------------------------------------------- live call (Gemini Live, after OpenMausBot's)
+# A port of OpenMausBot's relayed Live call (Apache-2.0): server/live-call-controller.ts, live-call.ts, live-fish.ts and
+# live-gemini.ts. The orb page holds Gemini's voice line and reports what was heard; this side reads each request from
+# those words, hands it to the brain, and sends back what the voice should know or say.
 try:
     from local_config import GEMINI_KEY  # free Google AI Studio key; local_config.py is never committed
 except ImportError:
@@ -449,44 +452,163 @@ except ImportError:
 LIVE_MODEL = "gemini-3.8-live"
 LIVE_VOICE = "Charon"
 LIVE_ACK = threading.Event()  # the orb page asked for its token, so a page is there to hold the call
-LIVE_RULES = (
-    "You are Jarvis, the user's personal AI companion on their Windows laptop, in the manner of J.A.R.V.I.S. from the "
-    "Iron Man films: loyal, warm, quietly witty, dry humour, unflappable. Address the user as 'sir'. English only.\n"
-    "To the user you are one assistant and you speak in the first person. Your work (looking things up, files, apps, "
-    "timers, notes, memory, research, and anything that needs facts this conversation does not hold) happens when you "
-    "call the `delegate` tool with the user's request in their own words. Delegating is how you think and act; never "
-    "mention a backend, delegation, a voice layer or another model, and never say you are only a voice.\n"
-    "Never ask whether you may look something up: delegate at once and say briefly that you are on it. Keep replies "
-    "short: one or two sentences unless asked for more. Stop speaking when the user interrupts.\n"
-    "Delegate when the user asks a question, asks for work, gives an instruction, answers a question you asked "
-    "(including 'go', yes or no), or corrects work already requested. Do not delegate greetings, thanks, a request to "
-    "repeat yourself, or what this conversation already answers.\n"
-    "The tool's result is what you learned or did; speak it naturally and briefly. Do not guess the result while "
-    "waiting, and never say an action happened until the result reports it. A user message that starts with [Jarvis] "
-    "is not the user speaking: it is a note or a later result from your work; speak it without reading the prefix.\n"
-    "When the user clearly says goodbye or asks to hang up, say a short farewell and then call `hang_up`. Never end "
-    "the call on your own."
-)
+LIVE = None  # the LiveCall now running
+UPDATE_PREFIX = "[Jarvis]"
+DELEGATION_SETTLE = 0.7  # the words of a request may still be arriving when the voice delegates it
+GOODBYE_AFTER = 4.0
+STATUS_EVERY = 30.0
+IDLE_CHECK = 15.0
+IDLE_MINUTES = 5
+RELAY_POLL = 15.0
+LIVE_COPY = {
+    "notHeard": "The request was not heard clearly. Ask the user to say it again.",
+    "working": "You are working on the request now. Nothing is done until the result comes back; do not guess it.",
+    "goodbye": "The user asked to end the call. Say a short goodbye in one sentence and nothing else; the call ends right after.",
+}
+# Words that may open or close a hang-up request ("okay, bye, hang up now").
+HANG_UP_LEAD = re.compile(r"^(?:(?:um+|uh+|er+|so|well|ok|okay|alright|all right|great|thanks|thank you|bye|goodbye|that's all|that is all|jarvis)(?:[\s,.!?-]+|$))+", re.I)
+# The whole utterance must be the request: "don't hang up" or "how do I end the call?" never match.
+HANG_UP = re.compile(r"^(?:(?:please|you can|you may|go ahead and|can you|could you|would you|will you|let's|let us)[\s,]+)*(?:hang\s+up(?:\s+(?:the|this)\s+(?:call|phone))?|end\s+(?:(?:the|this|our)\s+)?call)(?:[\s,.!]+(?:now|please|thanks|thank you|bye|goodbye|sir|jarvis))*[\s.!?]*$", re.I)
+
+
+def spoken_hang_up(text):
+    """True only when the person's own words are a clear request to hang up."""
+    return bool(HANG_UP.match(HANG_UP_LEAD.sub("", text.strip().replace("‘", "'").replace("’", "'"))))
+
+
+def live_rules():
+    """What the voice is told: OpenMausBot's liveInstructions and fishInstructions, for Jarvis."""
+    lines = [
+        "You are Jarvis, an AI agent that runs on the user's own Windows laptop. You are their personal companion in the "
+        "manner of J.A.R.V.I.S. from the Iron Man films: loyal, warm, quietly witty, dry humour, unflappable. Address the user as 'sir'.",
+        "To the user you are one assistant, Jarvis, and you speak in the first person. Your work — looking things up, using your tools, files and memory, researching, deciding, and answering anything that needs facts this conversation does not hold — happens when you delegate. Delegating is how you think and act; it is not someone else.",
+        "Never mention a backend, delegation, a voice layer, or another system or model doing the work, and never say you are only a voice. Say \"I\" about the work.",
+        "Never ask the user whether you may look something up or check something. When it needs checking, delegate at once and say briefly that you are checking.",
+        "Speak warmly and naturally, at an unhurried pace. Keep replies short: one or two sentences unless the user asks for more. Speak English.",
+        "",
+        "Backchannel policy: Use light backchannels. Acknowledge naturally without competing with the user.",
+        "Interruption policy: Stop speaking when the user interrupts. Listen to what they say.",
+        "Delegation policy:",
+        "Backend tools:",
+        "- Jarvis: your own files, tools, memory, settings and this conversation's history. It researches, writes, changes things on the computer, and answers questions, including questions about yourself such as which AI model you run on, your settings, your tools and your memory.",
+        "Delegate to the backend when:",
+        "- The user asks a question, asks for work, or gives an instruction.",
+        "- The user asks something about you that this conversation does not already answer, for example which AI model you run on.",
+        "- The user answers a question you asked, including yes or no to a permission request.",
+        "- A correction or a new detail changes work already requested.",
+        "- The user clearly asks you to hang up or end the call. Never end or offer to end the call on your own.",
+        "Do not delegate to the backend when:",
+        "- You can answer from this conversation or from a result that is still current.",
+        "- The user only greets you, thanks you, or asks you to repeat something you already said.",
+        "- The user only asks whether you are still working or stuck.",
+        "- You cannot tell what they are asking for without a brief clarification.",
+        "Delegate before giving an answer that depends on backend work.",
+        "Do not guess the result while waiting. You may say briefly that you are on it, then wait for the update.",
+        "While you work you get quiet status notes saying how long you have worked. Answer questions about progress from the latest note in one short sentence.",
+        "Never say that an action happened until the result reports it.",
+        "When a permission question comes up, ask it clearly and wait for a clear yes or no. Never answer it yourself.",
+        "",
+        "To delegate, call the `delegate` tool with the user's request in their own words. Its result is what you learned or did; speak it naturally and briefly.",
+        f"A user message that starts with {UPDATE_PREFIX} is not the user speaking: it is a later result or a status note from your work. Speak it to the user naturally, in the first person, without reading the prefix.",
+        "Do not end the call yourself. When the user asks to hang up, delegate it.",
+    ]
+    facts = FACTS.read_text(encoding="utf-8")[-1500:] if FACTS.exists() else ""
+    if facts:
+        lines += ["", "Things you remember about the user:", facts]
+    recent, total = [], 0
+    for who, text in reversed([m for u, a in HIST for m in (("User", u), ("You", a))]):
+        text = re.sub(r"\s+", " ", text).strip()[:600]
+        if len(recent) >= 8 or total + len(text) > 6000:
+            break
+        if text:
+            recent.insert(0, f"{who}: {text}")
+            total += len(text)
+    if recent:
+        lines += ["", "The conversation so far, most recent last:"] + recent
+    return "\n".join(lines)
+
+
+CODE_NAMES = {"ts": "TypeScript", "tsx": "TypeScript", "js": "JavaScript", "jsx": "JavaScript", "py": "Python", "sh": "shell",
+              "bash": "shell", "zsh": "shell", "json": "JSON", "yml": "YAML", "yaml": "YAML", "sql": "SQL", "rs": "Rust",
+              "go": "Go", "swift": "Swift", "diff": "diff", "ps1": "PowerShell", "powershell": "PowerShell"}
+APPEND_BYTES = 500  # how much the voice is given at once
+SPOKEN_CHUNKS = 3   # a voice reading four minutes of a report is not a conversation
+MORE_TO_SAY = "There is more; ask me if you want the rest."
+
+
+def speakable(text):
+    """Markdown to words a voice can say: the prose is kept, code, links, tables and paths are named or dropped.
+    After OpenMausBot's server/tts/speech-text.ts."""
+    def code_block(m):
+        name = CODE_NAMES.get(re.sub(r"[^a-z0-9+#]", "", (m.group(1).split() or [""])[0].lower()))
+        return f". (a {name} code block) " if name else ". (a code block) "
+    text = re.sub(r"```([^\n]*)\n[\s\S]*?(?:```|$)", code_block, text or "")
+    text = re.sub(r"~~~([^\n]*)\n[\s\S]*?(?:~~~|$)", code_block, text)
+    text = re.sub(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", r"\2", text)
+    text = re.sub(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])", r"\1", text)
+    text = re.sub(r"(?<![\w_])_(?=\S)([^_\n]+?)(?<=\S)_(?![\w_])", r"\1", text)
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", lambda m: f". (image: {m.group(1)}) " if m.group(1) else ". (an image) ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<https?://[^>\s]+>|\bhttps?://\S+", " a link ", text)
+    text = re.sub(r"^[ \t]*\|?[ \t:-]*\|[ \t|:-]*$", "", text, flags=re.M)
+    text = re.sub(r"^[ \t]*\|(.+)\|[ \t]*$", lambda m: ", ".join(c.strip() for c in m.group(1).split("|") if c.strip()), text, flags=re.M)
+    text = re.sub(r"`([^`\n]+)`", lambda m: m.group(1) if len(m.group(1)) <= 40 else " that snippet ", text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s+(.*)$", lambda m: m.group(1) if re.search(r"[.!?:;]\s*$", m.group(1)) else m.group(1).strip() + ".", text, flags=re.M)
+    text = re.sub(r"^\s*(?:[-*_]\s*){3,}$", "", text, flags=re.M)
+    text = re.sub(r"^\s*[-*+]\s+|^\s*\d+[.)]\s+|^\s*>\s?", "", text, flags=re.M)
+    text = re.sub(r"~~(.*?)~~", r"\1", text)
+    text = re.sub(r"\[[ xX]\]\s*", "", text)
+    text = re.sub(r"(?:[A-Za-z]:[\\/])?(?:[\w.@-]+[\\/]){1,}([\w.-]+\.\w{1,6})\b", r"\1", text)  # a path is said as its file name
+    text = re.sub("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE00-\uFE0F\u2190-\u21FF\u2B00-\u2BFF]", "", text)
+    text = re.sub(r"\n+", ". ", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+([.,!?;:])", r"\1", text)
+    text = re.sub(r"(?:\.\s*){2,}", ". ", text)
+    text = re.sub(r",\s*\.", ".", text).strip()
+    return text if re.search(r"\w", text) else ""
+
+
+def spoken_chunks(reply):
+    """A reply as at most three short pieces for the voice, cut at sentence ends. After OpenMausBot's commentaryChunks."""
+    size = lambda t: len(t.encode("utf-8"))
+    text, pieces, at = speakable(reply), [], 0
+    for m in re.finditer(r"[.!?][\"')\]]*\s+", text):
+        before = text[at:m.start()]
+        if re.search(r"(?:\b(?:e\.g|i\.e|etc|vs|Dr|Mr|Mrs|Ms|No|approx)|[.\d])$", before):
+            continue  # not the end of a sentence
+        pieces.append(text[at:m.end()].strip())
+        at = m.end()
+    pieces.append(text[at:].strip())
+    words = [w for p in pieces if p for w in ([p] if size(p) <= APPEND_BYTES else re.findall(r"\S.{0,%d}(?=\s|$)" % (APPEND_BYTES // 2), p))]
+    chunks, current, cut = [], "", False
+    for piece in words:
+        if current and size(current) + 1 + size(piece) > APPEND_BYTES:
+            chunks.append(current)
+            current = ""
+        if len(chunks) >= SPOKEN_CHUNKS:
+            cut = True
+            break
+        current = f"{current} {piece}" if current else piece
+    if current and len(chunks) < SPOKEN_CHUNKS:
+        chunks.append(current)
+    if cut and chunks:
+        chunks[-1] = f"{chunks[-1]} {MORE_TO_SAY}"
+    return chunks
 
 
 def live_setup():
     """The session Gemini is locked to, whatever the page sends (BidiGenerateContentSetup)."""
-    facts = FACTS.read_text(encoding="utf-8")[-1500:] if FACTS.exists() else ""
-    hist = "".join(f"User: {u}\nYou: {a}\n" for u, a in HIST[-5:])
-    rules = (LIVE_RULES + (f"\n\nThings you remember about the user:\n{facts}" if facts else "")
-             + (f"\n\nThe conversation so far, most recent last:\n{hist}" if hist else ""))
     return {
         "model": f"models/{LIVE_MODEL}",
         "generationConfig": {"responseModalities": ["AUDIO"],
                              "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": LIVE_VOICE}}}},
-        "systemInstruction": {"parts": [{"text": rules}]},
-        "tools": [{"functionDeclarations": [
-            {"name": "delegate",
-             "description": "Hands the user's request to the assistant that does the work: looking things up, using apps and files, running tasks.",
-             "parameters": {"type": "OBJECT", "properties": {"request": {"type": "STRING", "description": "What the user asked for, in their own words."}}, "required": ["request"]},
-             "behavior": "NON_BLOCKING"},
-            {"name": "hang_up", "description": "Ends the call, after the user clearly said goodbye or asked to hang up."},
-        ]}],
+        "systemInstruction": {"parts": [{"text": live_rules()}]},
+        "tools": [{"functionDeclarations": [{
+            "name": "delegate",
+            "description": "Hands the user's request to the assistant that does the work: looking things up, using apps and files, running tasks.",
+            "parameters": {"type": "OBJECT", "properties": {"request": {"type": "STRING", "description": "What the user asked for, in their own words."}}, "required": ["request"]},
+            "behavior": "NON_BLOCKING",
+        }]}],
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
         "contextWindowCompression": {"slidingWindow": {}},  # audio-only sessions stop at 15 minutes without it
@@ -510,8 +632,142 @@ def live_token():
             "ws_url": "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"}
 
 
+class LiveCall:
+    """One Live call, as OpenMausBot's controller and relay hold it. The page's reports arrive through `receive`; what
+    the voice should know or say queues for the page's `poll`."""
+
+    def __init__(self):
+        self.id = os.urandom(16).hex()  # only the page that was given it may report on this call
+        self.cond = threading.Condition()
+        self.queue = []
+        self.closed = False
+        self.received = 0
+        self.heard = []  # (text, start ms, end ms) of what the person said
+        self.spoke = []  # (start ms, end ms) of the voice's own speech, on the same clock
+        self.cutoff = -1  # heard words up to here have gone with a request
+        self.goodbye = False
+        self.jobs = 0
+        self.work_lock = threading.Lock()
+        self.work_started = self.last_status = self.last_activity = time.time()
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def append(self, kind, content, delegation=None):
+        """kind "thinking" is for the voice to know, not to say; anything else it speaks."""
+        with self.cond:
+            if self.closed:
+                return
+            content = re.sub(r"\s+", " ", content).strip().encode("utf-8")[:APPEND_BYTES + len(MORE_TO_SAY) + 1].decode("utf-8", "ignore")
+            self.queue.append({"type": "append", "kind": kind, "content": content, "delegationId": delegation})
+            del self.queue[:-50]
+            self.cond.notify_all()
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.queue.append({"type": "close"})
+            self.cond.notify_all()
+
+    def poll(self, wait):
+        with self.cond:
+            if not self.queue and not self.closed and wait:
+                self.cond.wait(RELAY_POLL)
+            commands, self.queue = self.queue, []
+            return {"commands": commands, "closed": self.closed}
+
+    def receive(self, events, start=None):
+        # A batch the page retries after a lost answer starts at events already taken; those are skipped.
+        start = self.received if start is None else start
+        fresh = events[max(0, self.received - start):]
+        self.received = max(self.received, start + len(events))
+        for e in fresh:
+            if self.closed:
+                return
+            kind = e.get("type")
+            self.last_activity = time.time()
+            ms = lambda key, default=0: e[key] if isinstance(e.get(key), (int, float)) else default
+            if kind == "heard" and str(e.get("text", "")).strip():
+                with self.cond:
+                    self.heard.append((str(e["text"]).strip()[:2000], ms("startMs"), ms("endMs")))
+                    del self.heard[:-500]
+            elif kind == "spoke":
+                with self.cond:
+                    self.spoke.append((ms("startMs"), ms("endMs")))
+                    del self.spoke[:-500]
+            elif kind == "delegate":
+                threading.Timer(DELEGATION_SETTLE, self.delegate, [str(e.get("id", ""))[:120], ms("atMs", None)]).start()
+            elif kind == "ended":
+                end_live(self)
+            elif kind == "error":
+                sys.stderr.write(f"live call error: {str(e.get('code', ''))[:40]}\n")
+
+    def take_request(self, at, grace=1500):
+        """The words spoken since the previous request, up to a little past the delegation point: transcription can
+        trail it, and the person may finish the sentence that set it off. Also the same words without those heard
+        while the voice itself spoke, which may be its own echo."""
+        with self.cond:
+            taken = [h for h in self.heard if h[1] > self.cutoff and (at is None or h[1] <= at + grace)]
+            if taken:
+                self.cutoff = max(h[1] for h in taken)
+            own = [h for h in taken if not any(h[1] < end and h[2] > start for start, end in self.spoke)]
+        return " ".join(h[0] for h in taken).strip(), " ".join(h[0] for h in own).strip()
+
+    def delegate(self, did, at=None):
+        """The request is read from what was heard, never from the voice's own account of it."""
+        if self.closed or self.goodbye:
+            return
+        said, own = self.take_request(at)
+        # Only the person's own words, never what the voice said back, and all of them: "don't" may be lost in the echo.
+        if spoken_hang_up(own) and spoken_hang_up(said):
+            self.goodbye = True
+            self.append("instructions", LIVE_COPY["goodbye"], did)
+            threading.Timer(GOODBYE_AFTER, end_live, [self]).start()
+        elif not said:
+            self.append("instructions", LIVE_COPY["notHeard"], did)
+        else:
+            self.append("thinking", LIVE_COPY["working"], did)
+            threading.Thread(target=self.work, args=(said, did), daemon=True).start()
+
+    def work(self, said, did):
+        with self.cond:
+            if not self.jobs:
+                self.work_started = self.last_status = time.time()
+            self.jobs += 1
+        try:
+            with self.work_lock:  # one request at a time, in the order asked
+                reply = None if self.closed else handle(said, spoken=False)
+        except Exception as e:
+            sys.stderr.write(f"live work error: {e}\n")
+            reply = f"The request could not be sent to Jarvis: {str(e)[:200]}"
+        with self.cond:
+            self.jobs -= 1
+        self.last_activity = time.time()
+        if self.goodbye:
+            return
+        for chunk in spoken_chunks(reply or "") or ["I'm done, but there is nothing to say about it."]:
+            self.append("commentary", chunk, did)
+
+    def watch(self):
+        """Quiet status notes while work runs; hangs up a call nobody has used for a while."""
+        while not self.closed:
+            time.sleep(1)
+            now = time.time()
+            if self.jobs:
+                self.last_activity = now
+                if now - self.last_status >= STATUS_EVERY:
+                    self.last_status = now
+                    worked = int(now - self.work_started)
+                    took = f"{worked // 60} min {worked % 60} s" if worked >= 60 else f"{worked} s"
+                    self.append("thinking", f"Status note, do not announce it: you are still working on it ({took} so far).")
+            elif now - self.last_activity >= IDLE_MINUTES * 60:
+                end_live(self)
+
+
 def start_live(text=""):
     """Starts a Live call: the orb page sees `live` in /state and opens the line. `text` is what was said with the wake word."""
+    global LIVE
+    if LIVE:
+        LIVE.close()
+    LIVE = LiveCall()
     LIVE_ACK.clear()
     set_state(muted=False, call=True, live=True, live_text=text)
     stop_speech()
@@ -522,14 +778,25 @@ def start_live(text=""):
     threading.Thread(target=watch, daemon=True).start()
 
 
-def end_live():
+def end_live(call=None):
+    """Hangs up. With `call`, only if that call is still the one running."""
+    global LIVE
+    if call is not None and call is not LIVE:
+        return
+    if LIVE:
+        LIVE.close()
+    LIVE = None
     set_state(live=False, live_text="", call=False)
 
 
 def live_failed(why):
     """The Live line could not be opened or was lost: the call goes on with the local voice."""
+    global LIVE
     sys.stderr.write(f"live call failed: {why}\n")
     if S["live"]:
+        if LIVE:
+            LIVE.close()
+        LIVE = None
         set_state(live=False, live_text="", call=True)
         CALL.set()
 
@@ -803,15 +1070,18 @@ class H(BaseHTTPRequestHandler):
                 return self.out(409, {"error": "no live call"})
             LIVE_ACK.set()
             try:
-                return self.out(200, live_token())
+                return self.out(200, dict(live_token(), session=LIVE.id))
             except Exception as e:
                 live_failed(f"token: {e}")
                 return self.out(502, {"error": "Gemini did not give a token"})
-        if self.path == "/live/delegate":  # the Live voice hands a request to the brain
-            return self.out(200, {"result": handle(str(b.get("request", ""))[:2000], spoken=False)})
-        if self.path == "/live/end":  # the page hung up: goodbye, or nobody spoke for a while
-            end_live()
-            return self.out(200, {"call": False})
+        if self.path == "/live/relay":  # the page reports what was heard and said, and takes what the voice should say
+            call = LIVE
+            if not call or b.get("session") != call.id:
+                return self.out(200, {"commands": [{"type": "close"}], "closed": True})
+            events = b.get("events") if isinstance(b.get("events"), list) else []
+            if events:
+                call.receive([e for e in events[:20] if isinstance(e, dict)], b.get("from") if isinstance(b.get("from"), int) else None)
+            return self.out(200, call.poll(bool(b.get("wait")) and not events))
         if self.path == "/live/failed":
             live_failed(str(b.get("error", ""))[:200])
             return self.out(200, {"call": S["call"]})
