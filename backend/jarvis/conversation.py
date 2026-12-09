@@ -951,8 +951,17 @@ _RESUME_Q = re.compile(r"^\W*(?:(?:ok(?:ay)?|jarvis|please)\W+)*(?:resume (?:aut
                        r"start again|you can act again)\W*$", re.I)
 
 
+# A live call (livecall.py): Gemini Live talks, the brain does the work.
+_LIVE_START = re.compile(r"^\W*(?:(?:hey\s+)?(?:spidey|jarvis)\W+)?(?:please\s+|can you\s+|let'?s\s+)?(?:(?:start|begin|open|have|do)"
+                         r"\s+(?:a\s+|the\s+)?(?:live\s+)?call|live\s+call|call\s+mode|call\s+me|talk\s+live)\W*$", re.I)
+_LIVE_END = re.compile(r"^\W*(?:(?:ok(?:ay)?|spidey|jarvis)\W+)*(?:(?:end|stop|close|finish)\s+(?:the\s+|this\s+|our\s+)?"
+                       r"(?:live\s+)?call|hang\s+up(?:\s+the\s+call)?)\W*$", re.I)
+
+
 def route_all(text: str, settings: Settings, find_app=None, spoken: bool = False) -> list[tuple[str, dict]] | None:
     """Split 'open chrome and then open whatsapp' into steps; every step must be understood."""
+    if _LIVE_START.match(text.strip()) or _LIVE_END.match(text.strip()):
+        return [("live_call", {"on": bool(_LIVE_START.match(text.strip()))})]
     if (m := _TYPING_START.match(text.strip())):
         if not m.group("app"):
             return [("typing_mode", {})]
@@ -1483,6 +1492,7 @@ class Conversation:
         self._recent_memes: list[str] = []   # the last few meme templates shown (so the next one is different)
         self._meme_turn = 0                  # replies so far (meme_rate "sometimes": about every third one)
         self.say_later = None                # set by the server: speak a line outside a turn (MausBot's late answers)
+        self.live_call = None                # set by the engine: start (True) or end (False) a live call, returns what to say
 
     @property
     def pending(self) -> ToolResult | None:
@@ -1899,6 +1909,9 @@ class Conversation:
             self.pending = None
             self.thread = None              # a fresh thread in MausBot too
             result = ToolResult("Okay, fresh start. What do you need?")
+        elif name == "live_call":
+            result = ToolResult(await self.live_call(bool(args.get("on"))) if self.live_call and self.channel == "local"
+                                else "I can only start a live call on the laptop itself.")
         elif name == "briefing":
             self.reply_kind = "chat"                  # spoken in the natural voice, like a person would
             result = ToolResult(await self._briefing())

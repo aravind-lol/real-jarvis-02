@@ -6,6 +6,8 @@ import hmac
 import re
 import sys
 import json
+import os
+import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -28,6 +30,7 @@ from .cloud import CloudSTT, CloudTTS, groq_key
 from .config import DATA_DIR, ROOT, Settings, api_token
 from .conversation import speakable
 from .engine import Engine
+from .livecall import LiveCall, gemini_key, live_token
 from .mausbot import MausBot
 from .telephony.manager import TelephonyManager
 from .tools import Reminders, ToolBox, ToolResult
@@ -44,6 +47,7 @@ class AppState:
     tel: TelephonyManager
     reminders: Reminders
     brain: MausBot
+    live: LiveCall | None = None
 
 
 S = AppState()
@@ -118,6 +122,8 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
                                                         daemon=True, name="voice-models").start() if mode == "voice" else None
     tools.summarize = S.engine.conversation.summarize
     S.tel = TelephonyManager(settings, S.brain, stt, tts, vad_factory, S.engine.emit, tools=tools)
+    S.live = None
+    S.engine.live_call = _live_switch
     S.reminders.on_due = lambda r: (S.engine.emit({"type": "reminder", "reminder": r}),
                                     S.engine.say_now(f"Reminder: {r['text']}."))
     tools.pomodoro.on_phase = _pomodoro_phase
@@ -191,6 +197,7 @@ async def lifespan(app: FastAPI):
     if getattr(S, "real_audio", False):
         threading.Thread(target=_warm_voice, daemon=True, name="voice-warm").start()
     yield
+    _live_end()
     if getattr(S, "hotkey", None):
         S.hotkey.stop()
     if getattr(S, "kill_switch", None):
@@ -294,7 +301,7 @@ async def overlay():
     playing = await asyncio.to_thread(edge.is_playing) if edge is not None else False
     tv = getattr(S.engine.tools, "tv", None) if S.engine.tools else None
     tv_on = bool(tv is not None and tv.hwnd and tv.window())      # cheap: only the remembered window is checked
-    return {"cloud": brain,
+    return {"cloud": brain, "live": getattr(S, "live", None) is not None,
             "io_mode": "voice" if S.engine.voice_on() else "chat",
             "killed": S.gate.killed.is_set(), "kill_hotkey": getattr(getattr(S, "kill_switch", None), "active", None),
             "looking": _looking(), "screen_reading": S.settings.get("screen_reading") is not False,
@@ -925,6 +932,121 @@ async def ws(websocket: WebSocket):
     finally:
         tick.cancel()
         S.engine.unsubscribe(q)
+
+
+# ---------------- live calls (livecall.py): Gemini Live talks, the brain does the work ----------------
+CALL_PAGE = Path(__file__).with_name("call.html")
+CALL_PROFILE = "edge-call"
+
+
+async def _live_handle(text: str) -> str:
+    """A request heard on the call, done the way a typed message is: Spidey's rules first, then MausBot."""
+    S.engine.emit({"type": "transcript", "role": "user", "text": text})
+    reply = " ".join([s async for s in S.engine.conversation.reply(text)])
+    if reply:
+        S.engine.emit({"type": "transcript", "role": "assistant", "text": reply})
+    return reply
+
+
+async def _live_switch(on: bool) -> str:
+    """Start or end a call ("start a call", "hang up"): what Spidey says about it."""
+    if not on:
+        if S.live is None:
+            return "We're not on a call."
+        _live_end()
+        return "Okay, call ended."
+    if not gemini_key():
+        return "Live calls need a Gemini key. Add GEMINI_API_KEY to the .env file, then restart me."
+    if S.live is not None:
+        return "We're already on a call. It's in the call window."
+    S.live = LiveCall(_live_handle, _live_end)
+    S.engine.stop_listening()                       # the call window has the microphone now
+    S.engine.say_hook = lambda text: (S.live.append("commentary", text) or True) if S.live else False
+    S.engine.emit({"type": "live", "on": True})
+    await asyncio.to_thread(_open_call_window)
+    return "Calling. Talk to me in the call window."
+
+
+def _live_end() -> None:
+    call, S.live = getattr(S, "live", None), None
+    if call is None:
+        return
+    call.close()
+    S.engine.say_hook = None
+    S.engine.emit({"type": "live", "on": False})
+    threading.Thread(target=_close_call_window, args=(3.0,), daemon=True, name="call-window").start()
+
+
+def _open_call_window() -> None:
+    """The call in a small Edge app window of its own (its own profile; the page may use the microphone)."""
+    from .browser import EDGE_PATHS
+    edge = next((e for e in EDGE_PATHS if os.path.exists(e)), None)
+    if edge is None:
+        return
+    url = f"http://127.0.0.1:{PORT}/call?token={api_token()}"
+    subprocess.Popen([edge, f"--app={url}", f"--user-data-dir={DATA_DIR / CALL_PROFILE}", "--no-first-run",
+                      "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required",
+                      "--window-size=380,540"], close_fds=True)
+
+
+def _close_call_window(after: float = 0.0) -> None:
+    time.sleep(after)
+    import psutil
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        try:
+            if (proc.info["name"] or "").lower() == "msedge.exe" and CALL_PROFILE in " ".join(proc.info["cmdline"] or []):
+                proc.terminate()
+        except (psutil.Error, OSError):
+            pass
+
+
+@app.get("/call", include_in_schema=False)
+async def call_page():
+    return FileResponse(CALL_PAGE)                  # no data in it: every call it makes needs the token
+
+
+@app.post("/api/live/start", dependencies=[Depends(auth)])
+async def live_start():
+    return {"say": await _live_switch(True), "on": S.live is not None}
+
+
+@app.post("/api/live/end", dependencies=[Depends(auth)])
+async def live_end():
+    _live_end()
+    return {"on": False}
+
+
+@app.post("/api/live/token", dependencies=[Depends(auth)])
+async def live_token_route():
+    if S.live is None:
+        raise HTTPException(409, "no live call")
+    try:
+        return {**await live_token(gemini_key()), "session": S.live.id}
+    except Exception as exc:                        # noqa: BLE001 — a bad key, no internet, Google's limits
+        S.engine.emit({"type": "error", "message": f"Live call could not start: {type(exc).__name__}"})
+        _live_end()
+        raise HTTPException(502, "Gemini did not give a token")
+
+
+@app.post("/api/live/relay", dependencies=[Depends(auth)])
+async def live_relay(request: Request):
+    """The call window reports what was heard and said, and takes what the voice should say."""
+    body = await request.json()
+    call = S.live
+    if call is None or not isinstance(body, dict) or body.get("session") != call.id:
+        return {"commands": [{"type": "close"}], "closed": True}
+    events = body.get("events") if isinstance(body.get("events"), list) else []
+    if events:
+        call.receive([e for e in events[:20] if isinstance(e, dict)], body.get("from") if isinstance(body.get("from"), int) else None)
+    return await call.poll(bool(body.get("wait")) and not events)
+
+
+@app.post("/api/live/failed", dependencies=[Depends(auth)])
+async def live_failed(request: Request):
+    body = await request.json()
+    S.engine.emit({"type": "error", "message": f"Live call ended: {str((body or {}).get('error', ''))[:200]}"})
+    _live_end()
+    return {"on": False}
 
 
 if FRONTEND.exists():

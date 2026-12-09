@@ -1,0 +1,313 @@
+"""Live calls, after MausBot's own Live call (OpenMausBot, Apache-2.0: live-call-controller.ts, live-call.ts, live-fish.ts,
+live-gemini.ts): a real-time voice (Gemini Live) holds the conversation in Spidey's call window, and every request is
+handed to the brain through Spidey's usual conversation, so Spidey's own commands still run on the laptop and
+everything else goes to MausBot.
+
+The call window (call.html) holds Gemini's line, the microphone and the voice, with a single-use token from here (the
+Gemini key never reaches a page). It reports what was heard and said to POST /api/live/relay and takes back what the
+voice should know or say. During a call the audio of what you say goes to Google; outside a call nothing does.
+GEMINI_API_KEY in .env (a free Google AI Studio key) turns calls on."""
+from __future__ import annotations
+
+import asyncio
+import datetime
+import os
+import re
+import secrets
+import time
+from typing import Awaitable, Callable
+
+import httpx
+
+from .conversation import speakable
+
+LIVE_MODEL = "gemini-3.8-live"
+LIVE_VOICE = "Charon"
+UPDATE_PREFIX = "[Spidey]"
+DELEGATION_SETTLE_S = 0.7      # the words of a request may still be arriving when the voice delegates it
+GOODBYE_S = 4.0
+STATUS_EVERY_S = 30.0
+IDLE_MINUTES = 5
+RELAY_POLL_S = 15.0
+APPEND_BYTES = 500             # how much the voice is given at once
+SPOKEN_CHUNKS = 3              # a voice reading four minutes of a report is not a conversation
+MORE_TO_SAY = "There is more; ask me if you want the rest."
+WS_URL = ("wss://generativelanguage.googleapis.com/ws/"
+          "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained")
+LIVE_COPY = {
+    "notHeard": "The request was not heard clearly. Ask the user to say it again.",
+    "working": "You are working on the request now. Nothing is done until the result comes back; do not guess it.",
+    "goodbye": "The user asked to end the call. Say a short goodbye in one sentence and nothing else; the call ends right after.",
+}
+# Words that may open or close a hang-up request ("okay, bye, hang up now").
+HANG_UP_LEAD = re.compile(r"^(?:(?:um+|uh+|er+|so|well|ok|okay|alright|all right|great|thanks|thank you|bye|goodbye|"
+                          r"that's all|that is all|spidey|jarvis)(?:[\s,.!?-]+|$))+", re.I)
+# The whole utterance must be the request: "don't hang up" or "how do I end the call?" never match.
+HANG_UP = re.compile(r"^(?:(?:please|you can|you may|go ahead and|can you|could you|would you|will you|let's|let us)[\s,]+)*"
+                     r"(?:hang\s+up(?:\s+(?:the|this)\s+(?:call|phone))?|end\s+(?:(?:the|this|our)\s+)?call)"
+                     r"(?:[\s,.!]+(?:now|please|thanks|thank you|bye|goodbye|sir|spidey|jarvis))*[\s.!?]*$", re.I)
+
+
+def gemini_key() -> str:
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def spoken_hang_up(text: str) -> bool:
+    """True only when the person's own words are a clear request to hang up."""
+    return bool(HANG_UP.match(HANG_UP_LEAD.sub("", text.strip().replace("‘", "'").replace("’", "'"))))
+
+
+def live_rules(name: str = "Spidey") -> str:
+    """What the voice is told: MausBot's liveInstructions and fishInstructions, for Spidey."""
+    return "\n".join([
+        f"You are {name}, an AI agent that runs on the user's own Windows laptop: a sharp, warm friend, relaxed and a bit witty.",
+        f"To the user you are one assistant, {name}, and you speak in the first person. Your work — looking things up, "
+        "using the laptop's apps, your tools, files and memory, researching, deciding, and answering anything that needs facts "
+        "this conversation does not hold — happens when you delegate. Delegating is how you think and act; it is not someone else.",
+        "Never mention a backend, delegation, a voice layer, or another system or model doing the work, and never say you are "
+        'only a voice. Say "I" about the work.',
+        "Never ask the user whether you may look something up or check something. When it needs checking, delegate at once and "
+        "say briefly that you are checking.",
+        "Speak warmly and naturally, at an unhurried pace. Keep replies short: one or two sentences unless the user asks for "
+        "more. Speak the language the user speaks.",
+        "",
+        "Backchannel policy: Use light backchannels. Acknowledge naturally without competing with the user.",
+        "Interruption policy: Stop speaking when the user interrupts. Listen to what they say.",
+        "Delegation policy:",
+        "Backend tools:",
+        f"- {name}: the laptop (opening apps and sites, typing, reminders, volume), your files, tools, memory and this "
+        "conversation's history. It researches, writes, changes things on the computer, and answers questions.",
+        "Delegate to the backend when:",
+        "- The user asks a question, asks for work, or gives an instruction.",
+        "- The user answers a question you asked, including yes or no to a permission request.",
+        "- A correction or a new detail changes work already requested.",
+        "- The user clearly asks you to hang up or end the call. Never end or offer to end the call on your own.",
+        "Do not delegate to the backend when:",
+        "- You can answer from this conversation or from a result that is still current.",
+        "- The user only greets you, thanks you, or asks you to repeat something you already said.",
+        "- The user only asks whether you are still working or stuck.",
+        "- You cannot tell what they are asking for without a brief clarification.",
+        "Delegate before giving an answer that depends on backend work.",
+        "Do not guess the result while waiting. You may say briefly that you are on it, then wait for the update.",
+        "While you work you get quiet status notes saying how long you have worked. Answer questions about progress from the "
+        "latest note in one short sentence.",
+        "Never say that an action happened until the result reports it.",
+        "When a permission question comes up, ask it clearly and wait for a clear yes or no. Never answer it yourself.",
+        "",
+        "To delegate, call the `delegate` tool with the user's request in their own words. Its result is what you learned or "
+        "did; speak it naturally and briefly.",
+        f"A user message that starts with {UPDATE_PREFIX} is not the user speaking: it is a later result or a status note from "
+        "your work. Speak it to the user naturally, in the first person, without reading the prefix.",
+        "Do not end the call yourself. When the user asks to hang up, delegate it.",
+    ])
+
+
+def live_setup(model: str = LIVE_MODEL, voice: str = LIVE_VOICE) -> dict:
+    """The session Gemini is locked to, whatever the page sends (BidiGenerateContentSetup)."""
+    return {
+        "model": f"models/{model}",
+        "generationConfig": {"responseModalities": ["AUDIO"],
+                             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
+        "systemInstruction": {"parts": [{"text": live_rules()}]},
+        "tools": [{"functionDeclarations": [{
+            "name": "delegate",
+            "description": "Hands the user's request to the assistant that does the work: looking things up, using apps "
+                           "and files, running tasks.",
+            "parameters": {"type": "OBJECT", "properties": {"request": {"type": "STRING", "description":
+                                                                        "What the user asked for, in their own words."}},
+                           "required": ["request"]},
+            "behavior": "NON_BLOCKING",
+        }]}],
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "contextWindowCompression": {"slidingWindow": {}},   # audio-only sessions stop at 15 minutes without it
+    }
+
+
+def field_mask(setup: dict) -> str:
+    return ",".join(f"{k}.{i}" if isinstance(v, dict) and v else k
+                    for k, v in setup.items() for i in (v if isinstance(v, dict) and v else [None]))
+
+
+async def live_token(key: str, client: httpx.AsyncClient | None = None) -> dict:
+    """A single-use token for the call window, so the Gemini key itself never reaches a page."""
+    setup = live_setup()
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def stamp(sec: int) -> str:
+        return (now + datetime.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    body = {"uses": 1, "expireTime": stamp(3600), "newSessionExpireTime": stamp(60),
+            "bidiGenerateContentSetup": setup, "fieldMask": field_mask(setup)}
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=20)
+    try:
+        r = await client.post("https://generativelanguage.googleapis.com/v1beta/auth_tokens", json=body,
+                              headers={"x-goog-api-key": key})
+    finally:
+        if own:
+            await client.aclose()
+    r.raise_for_status()
+    return {"token": r.json()["name"], "model": setup["model"], "ws_url": WS_URL}
+
+
+def spoken_chunks(reply: str) -> list[str]:
+    """A reply as at most three short pieces for the voice, cut at sentence ends. After MausBot's commentaryChunks."""
+    def size(t: str) -> int:
+        return len(t.encode("utf-8"))
+    text = speakable(reply)
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text) if s]
+    pieces = [w for p in sentences for w in ([p] if size(p) <= APPEND_BYTES else
+                                             re.findall(r"\S.{0,%d}(?=\s|$)" % (APPEND_BYTES // 2), p))]
+    chunks, current, cut = [], "", False
+    for piece in pieces:
+        if current and size(current) + 1 + size(piece) > APPEND_BYTES:
+            chunks.append(current)
+            current = ""
+        if len(chunks) >= SPOKEN_CHUNKS:
+            cut = True
+            break
+        current = f"{current} {piece}" if current else piece
+    if current and len(chunks) < SPOKEN_CHUNKS:
+        chunks.append(current)
+    if cut and chunks:
+        chunks[-1] = f"{chunks[-1]} {MORE_TO_SAY}"
+    return chunks
+
+
+class LiveCall:
+    """One call, as MausBot's controller and relay hold it. The window's reports arrive through receive(); what the voice
+    should know or say queues for the window's poll(). `handle(text)` does a request the way a typed message is done
+    (Spidey's rules first, then the brain) and returns the reply."""
+
+    def __init__(self, handle: Callable[[str], Awaitable[str]], on_end: Callable[[], None]):
+        self.id = secrets.token_hex(16)          # only the window given it may report on this call
+        self.handle, self.on_end = handle, on_end
+        self.queue: list[dict] = []
+        self.wake = asyncio.Event()
+        self.closed = False
+        self.received = 0
+        self.heard: list[tuple[str, float, float]] = []   # (text, start ms, end ms) of what the person said
+        self.spoke: list[tuple[float, float]] = []        # (start ms, end ms) of the voice's own speech
+        self.cutoff = -1.0                                 # heard words up to here have gone with a request
+        self.goodbye = False
+        self.jobs = 0
+        self.work_lock = asyncio.Lock()
+        self.work_started = self.last_status = self.last_activity = time.monotonic()
+        self.tasks: set = set()
+        self._spawn(self._watch())
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def append(self, kind: str, content: str, delegation: str | None = None) -> None:
+        """kind "thinking" is for the voice to know, not to say; anything else it speaks."""
+        if self.closed:
+            return
+        content = re.sub(r"\s+", " ", content).strip().encode("utf-8")[:APPEND_BYTES + len(MORE_TO_SAY) + 1]
+        self.queue.append({"type": "append", "kind": kind, "content": content.decode("utf-8", "ignore"),
+                           "delegationId": delegation})
+        del self.queue[:-50]
+        self.wake.set()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.queue.append({"type": "close"})
+        self.wake.set()
+
+    async def poll(self, wait: bool) -> dict:
+        if not self.queue and not self.closed and wait:
+            self.wake.clear()
+            try:
+                await asyncio.wait_for(self.wake.wait(), RELAY_POLL_S)
+            except asyncio.TimeoutError:
+                pass
+        commands, self.queue = self.queue, []
+        return {"commands": commands, "closed": self.closed}
+
+    def receive(self, events: list[dict], start: int | None = None) -> None:
+        # A batch the window retries after a lost answer starts at events already taken; those are skipped.
+        start = self.received if start is None else start
+        fresh = events[max(0, self.received - start):]
+        self.received = max(self.received, start + len(events))
+        for e in fresh:
+            if self.closed:
+                return
+            kind = e.get("type")
+            self.last_activity = time.monotonic()
+
+            def ms(key, default=0.0):
+                return float(e[key]) if isinstance(e.get(key), (int, float)) else default
+            if kind == "heard" and str(e.get("text", "")).strip():
+                self.heard = (self.heard + [(str(e["text"]).strip()[:2000], ms("startMs"), ms("endMs"))])[-500:]
+            elif kind == "spoke":
+                self.spoke = (self.spoke + [(ms("startMs"), ms("endMs"))])[-500:]
+            elif kind == "delegate":
+                self._spawn(self._delegate_soon(str(e.get("id", ""))[:120], ms("atMs", None)))
+            elif kind == "ended":
+                self.on_end()
+
+    def take_request(self, at: float | None, grace: float = 1500) -> tuple[str, str]:
+        """The words spoken since the previous request, up to a little past the delegation point; and the same words
+        without those heard while the voice itself spoke, which may be its own echo."""
+        taken = [h for h in self.heard if h[1] > self.cutoff and (at is None or h[1] <= at + grace)]
+        if taken:
+            self.cutoff = max(h[1] for h in taken)
+        own = [h for h in taken if not any(h[1] < end and h[2] > start for start, end in self.spoke)]
+        return " ".join(h[0] for h in taken).strip(), " ".join(h[0] for h in own).strip()
+
+    async def _delegate_soon(self, did: str, at: float | None) -> None:
+        await asyncio.sleep(DELEGATION_SETTLE_S)
+        await self.delegate(did, at)
+
+    async def delegate(self, did: str, at: float | None = None) -> None:
+        """The request is read from what was heard, never from the voice's own account of it."""
+        if self.closed or self.goodbye:
+            return
+        said, own = self.take_request(at)
+        # Only the person's own words, never what the voice said back, and all of them: "don't" may be lost in the echo.
+        if spoken_hang_up(own) and spoken_hang_up(said):
+            self.goodbye = True
+            self.append("instructions", LIVE_COPY["goodbye"], did)
+            await asyncio.sleep(GOODBYE_S)
+            self.on_end()
+        elif not said:
+            self.append("instructions", LIVE_COPY["notHeard"], did)
+        else:
+            self.append("thinking", LIVE_COPY["working"], did)
+            self._spawn(self._work(said, did))
+
+    async def _work(self, said: str, did: str) -> None:
+        if not self.jobs:
+            self.work_started = self.last_status = time.monotonic()
+        self.jobs += 1
+        try:
+            async with self.work_lock:      # one request at a time, in the order asked
+                reply = "" if self.closed else await self.handle(said)
+        except Exception as exc:            # noqa: BLE001 — the voice must hear something
+            reply = f"That could not be done just now: {str(exc)[:200]}"
+        finally:
+            self.jobs -= 1
+        self.last_activity = time.monotonic()
+        if self.goodbye or self.closed:
+            return
+        for chunk in spoken_chunks(reply) or ["I'm done, but there is nothing to say about it."]:
+            self.append("commentary", chunk, did)
+
+    async def _watch(self) -> None:
+        """Quiet status notes while work runs; hangs up a call nobody has used for a while."""
+        while not self.closed:
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            if self.jobs:
+                self.last_activity = now
+                if now - self.last_status >= STATUS_EVERY_S:
+                    self.last_status = now
+                    worked = int(now - self.work_started)
+                    took = f"{worked // 60} min {worked % 60} s" if worked >= 60 else f"{worked} s"
+                    self.append("thinking", f"Status note, do not announce it: you are still working on it ({took} so far).")
+            elif now - self.last_activity >= IDLE_MINUTES * 60:
+                self.on_end()

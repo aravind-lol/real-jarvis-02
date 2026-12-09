@@ -117,9 +117,12 @@ class Engine:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.speaker: Speaker | None = None
         self.mic: Microphone | None = None
+        self.live_call = None          # set by the server: async (on: bool) -> what to say (livecall.py)
+        self.say_hook = None           # set by the server during a live call: takes unprompted lines instead of the speaker
         self.conversation = Conversation(settings, brain, tools, "local")
         self.conversation.notify = self.emit
         self.conversation.say_later = self.say_now     # MausBot's answers that come after the turn
+        self.conversation.live_call = self._live_call
         self._yes_ignored = False      # hands-free: a risky "yes" with no wake word is ignored once
         self.state = "idle"
         self.listening = False
@@ -728,6 +731,7 @@ class Engine:
         self.conversation = Conversation(self.settings, self.brain, self.tools, "local")   # a fresh MausBot thread too
         self.conversation.notify = self.emit
         self.conversation.say_later = self.say_now
+        self.conversation.live_call = self._live_call
         self.emit({"type": "conversation", "id": self.conversation.id})
 
     def latency_summary(self) -> dict:
@@ -782,7 +786,12 @@ class Engine:
 
     def say_now(self, text: str) -> None:
         """Speak an unprompted line (e.g. a reminder) once JARVIS is not mid-reply or mid-sentence from the user."""
+        if self.say_hook and self.say_hook(text):     # on a live call the call's voice says it
+            return
         self._spawn(self._say_when_free(text))
+
+    async def _live_call(self, on: bool) -> str:
+        return await self.live_call(on) if self.live_call else "Live calls aren't available here."
 
     async def _say_when_free(self, text: str, max_wait: float = 90.0) -> None:
         end = time.monotonic() + max_wait
