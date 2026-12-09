@@ -984,9 +984,10 @@ def _open_call_window() -> None:
     if edge is None:
         return
     url = f"http://127.0.0.1:{PORT}/call?token={api_token()}"
-    subprocess.Popen([edge, f"--app={url}", f"--user-data-dir={DATA_DIR / CALL_PROFILE}", "--no-first-run",
-                      "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required",
-                      "--window-size=380,540"], close_fds=True)
+    # A guest session: no sign-in, no sync and nothing kept (a helper window must not pick up your Microsoft account).
+    subprocess.Popen([edge, f"--app={url}", f"--user-data-dir={DATA_DIR / CALL_PROFILE}", "--guest", "--no-first-run",
+                      "--disable-sync", "--no-default-browser-check", "--use-fake-ui-for-media-stream",
+                      "--test-type", "--autoplay-policy=no-user-gesture-required", "--window-size=380,540"], close_fds=True)
 
 
 def _close_call_window(after: float = 0.0) -> None:
