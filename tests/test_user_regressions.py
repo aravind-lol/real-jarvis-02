@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from jarvis.conversation import Conversation, route_all, world_time
 from jarvis.tools import Reminders, ToolBox
 
@@ -29,7 +29,7 @@ def say(conv, text):
     ("Turn the volume up.", "system_volume"),     # JARVIS can do this since 22 Oct
     ("Turn on bluetooth.", "open_settings"),      # can't flip it, but opens the Bluetooth page with an honest sentence
     ("Turn off the night light settings app.", "cant"),
-    ("What's the weather today?", "cant"),
+    ("What's the weather today?", "web_answer"),   # handed to the brain (MausBot)
     ("Close it.", "cant"),
     ("Start a timer for 5 minutes.", "create_reminder"),
     ("Lock my screen.", "run_command"),
@@ -60,14 +60,14 @@ def test_correction_opens_the_last_one(settings, box):
 
 
 def test_shutdown_offer_locks_on_yes(settings, box):
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     assert "lock the screen" in say(conv, "shut down the laptop")
     say(conv, "yes")
     assert box.ran == [["rundll32.exe", "user32.dll,LockWorkStation"]]
 
 
 def test_reminder_asks_for_time_then_sets_it(settings, box):
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     assert say(conv, "Remind me tomorrow to call mom.") == "Sure, what time tomorrow?"
     assert "tomorrow at 9 AM" in say(conv, "9 am")
     assert box.reminders.pending()[0]["text"] == "call mom"
@@ -75,14 +75,14 @@ def test_reminder_asks_for_time_then_sets_it(settings, box):
 
 def test_i_meant_reruns_last_search(settings, box):
     settings.update({"browser": "default"})
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     say(conv, "search for modi speeches on youtube")
     say(conv, "No, I meant Rahul Gandhi speeches.")
     assert box.launched[-1].endswith("search_query=Rahul+Gandhi+speeches")
 
 
 def test_ip_address_is_spoken_naturally(settings, box):
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     assert say(conv, "What's my IP address?") == "Your IP address is 192.168.1.7."
 
 
@@ -102,7 +102,7 @@ def test_pdf_one_picks_the_pdf(settings, box, tmp_path):
     (d / "GenCV.docx").write_text("x")
     (d / "GenCV.pdf").write_text("x")
     settings.update({"search_dirs": [str(d)]})
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     assert "Which one" in say(conv, "open my GenCV")
     say(conv, "the PDF one")
     assert str(box.launched[-1]).endswith("GenCV.pdf")

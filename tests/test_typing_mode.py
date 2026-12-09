@@ -1,7 +1,7 @@
 """Typing mode: "type" on its own, then everything said or typed goes into the app word for word, until "end"."""
 import pytest
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from jarvis.conversation import TYPING_IDLE_S, Conversation, route_all
 from jarvis.tools import Reminders, ToolBox
 
@@ -22,7 +22,7 @@ def tb(settings, tmp_path, monkeypatch):
 
 @pytest.fixture
 def conv(settings, tb):
-    c = Conversation(settings, FakeLLM(), tb)
+    c = Conversation(settings, FakeBrain(), tb)
     c.events = []
     c.notify = c.events.append
     return c
@@ -154,7 +154,7 @@ def test_dictated_words_never_reach_the_model_thread(conv, tb):
 
 
 def test_only_on_the_laptop(settings, tb):
-    phone = Conversation(settings, FakeLLM(), tb, channel="phone")
+    phone = Conversation(settings, FakeBrain(), tb, channel="phone")
     tb.d.use(1)
     assert "laptop" in say(phone, "type") and phone.typing is None
 
@@ -208,9 +208,3 @@ def test_other_apps_still_get_key_presses(tmp_path, monkeypatch):
     assert d._send_unicode("hello", 1) == 5 and u.sent("send") and not u.chars
 
 
-def test_the_interpreter_cannot_start_it(settings):
-    from jarvis.conversation import grounded  # noqa: F401  (the guard is in Conversation: typing_mode is excluded)
-    import inspect
-    from jarvis import conversation
-    assert "INTERPRETER_NEVER for s in again" in inspect.getsource(conversation.Conversation._reply)
-    assert {"typing_mode", "resume_actions", "app_access"} <= conversation.INTERPRETER_NEVER

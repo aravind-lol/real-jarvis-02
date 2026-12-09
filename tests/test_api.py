@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
 from jarvis import server
 from jarvis.testing import ScriptedMic, SilentSpeaker
 
@@ -10,7 +10,7 @@ from jarvis.testing import ScriptedMic, SilentSpeaker
 def client(settings):
     ScriptedMic.script = []
     server.S.no_hotkey = True  # never grab a real system-wide hotkey in tests
-    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, llm=FakeLLM(), stt=FakeSTT(),
+    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, brain=FakeBrain(), stt=FakeSTT(),
                  tts=FakeTTS(), vad_factory=EnergyVAD)
     with TestClient(server.app) as c:
         yield c

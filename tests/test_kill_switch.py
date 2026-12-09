@@ -1,8 +1,6 @@
 """The kill switch: a latching stop for every click and key, from a hotkey, the API or the breaker; lifted only by the
 person saying resume."""
-import asyncio
 import ctypes
-import json
 import threading
 import time
 import types
@@ -10,16 +8,15 @@ import types
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
 from gate_fakes import FakeCtrl, make_desktop
 from jarvis import hotkey, server
 from jarvis.audit import Audit
 from jarvis.conversation import Conversation, route_all
 from jarvis.desktop import DesktopError
-from jarvis.gate import ABORT, Action, Gate
+from jarvis.gate import ABORT, Gate
 from jarvis.testing import ScriptedMic, SilentSpeaker
 from jarvis.tools import Reminders, ToolBox, ToolResult
-from test_browser_agent import FORM, FormEdge, PlanningLLM
 from test_conv_iterations import say
 
 
@@ -128,7 +125,7 @@ def test_abort_stops_window_searches_and_control_searches(tmp_path, monkeypatch)
 def client(settings):
     ScriptedMic.script = []
     server.S.no_hotkey = True
-    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, llm=FakeLLM(), stt=FakeSTT(),
+    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, brain=FakeBrain(), stt=FakeSTT(),
                  tts=FakeTTS(), vad_factory=EnergyVAD)
     with TestClient(server.app) as c:
         yield c
@@ -197,7 +194,7 @@ def test_resume_routes_only_for_the_plain_phrases(settings):
 
 
 def test_user_resume_lifts_the_latch(settings, box):
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     box.gate.kill()
     assert "I'm back" in say(conv, "resume") and not box.gate.killed.is_set()
     assert not ABORT.is_set()
@@ -205,92 +202,17 @@ def test_user_resume_lifts_the_latch(settings, box):
 
 
 def test_bare_resume_is_media_play_when_nothing_is_stopped(settings, box):
-    conv = Conversation(settings, FakeLLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     assert route_all("resume", settings)[0][0] == "browser_media"
     assert box.gate.killed.is_set() is False
 
 
-def test_interpreter_output_can_never_resume(settings, box):
-    class Interp(FakeLLM):
-        async def cloud_only(self, messages, max_tokens=80):
-            return "start again"                                           # what a tricked model might answer
-    text = "start moving again please"
-    assert route_all(text, settings, box.find_app) is None
-    conv = Conversation(settings, Interp(), box)
-    box.gate.kill()
-    say(conv, text)
-    assert box.gate.killed.is_set()
-
 
 def test_a_phone_caller_cannot_resume(settings, box):
-    conv = Conversation(settings, FakeLLM(), box, channel="phone")
+    conv = Conversation(settings, FakeBrain(), box, channel="phone")
     box.gate.kill()
     assert "only start acting again" in say(conv, "start again")
     assert box.gate.killed.is_set()
 
 
-# ---------- the form agent ----------
-class GatedEdge(FormEdge):
-    """FormEdge whose act() asks the real gate first, like EdgeController.act does."""
 
-    def __init__(self, gate):
-        super().__init__()
-        self.gate, self.after = gate, None
-
-    def act(self, el_id, action, value=None):
-        from jarvis.browser import BrowserError
-        d = self.gate.authorize(Action("browser_fill" if action == "fill" else "browser_click", None, "msedge.exe", "", "f"))
-        if d.verdict == "deny":
-            raise BrowserError(d.say)
-        out = super().act(el_id, action, value)
-        if self.after:
-            self.after(len(self.acts))
-        return out
-
-
-def agent_box(settings, tmp_path, edge, gate):
-    settings.update({"browser": "edge", "save_conversations": False})
-    return ToolBox(settings, Reminders(tmp_path / "r.json"), launcher=lambda a: None, browser=lambda u: None,
-                   opener=lambda p: None, runner=lambda a: "ok", edge=edge, gate=gate)
-
-
-def test_agent_actions_are_capped_at_six_per_round(settings, tmp_path):
-    gate = Gate(None, Audit(tmp_path / "a.log"))
-    edge = GatedEdge(gate)
-    llm = PlanningLLM([{"actions": [{"do": "fill", "id": 1, "value": f"v{i}"} for i in range(8)], "status": "continue"}])
-    conv = Conversation(settings, llm, agent_box(settings, tmp_path, edge, gate))
-    say(conv, "fill this form with v0 v1 v2 v3 v4 v5 v6 v7")
-    assert len(edge.acts) == 6
-
-
-def test_agent_loop_stops_when_the_kill_switch_is_pressed(settings, tmp_path):
-    gate = Gate(None, Audit(tmp_path / "a.log"))
-    edge = GatedEdge(gate)
-    edge.after = lambda n: gate.kill() if n == 2 else None
-    llm = PlanningLLM([{"actions": [{"do": "fill", "id": 1, "value": "a"}, {"do": "fill", "id": 1, "value": "b"},
-                                    {"do": "fill", "id": 1, "value": "c"}], "status": "continue"}] * 3)
-    conv = Conversation(settings, llm, agent_box(settings, tmp_path, edge, gate))
-    out = say(conv, "fill this form with a b c")
-    assert len(edge.acts) == 2 and out.startswith("Stopped") and "resume" in out
-
-
-def test_agent_breaker_pauses_it_on_the_seventh_quick_action(settings, tmp_path):
-    gate = Gate(None, Audit(tmp_path / "a.log"))
-    edge = GatedEdge(gate)
-    plan = {"actions": [{"do": "fill", "id": 1, "value": "z"}] * 6, "status": "continue"}
-    conv = Conversation(settings, PlanningLLM([plan, plan]), agent_box(settings, tmp_path, edge, gate))
-    out = say(conv, "fill this form with z")
-    assert len(edge.acts) == 6 and gate.killed.is_set() and "I paused myself, say resume to continue." in out
-    say(conv, "start again")
-    assert not gate.killed.is_set()
-
-
-def test_the_final_press_asks_for_a_whole_yes_and_checks_the_page(settings, tmp_path):
-    gate = Gate(None, Audit(tmp_path / "a.log"))
-    edge = GatedEdge(gate)
-    llm = PlanningLLM([{"actions": [{"do": "click", "id": 6}], "status": "continue"}])
-    conv = Conversation(settings, llm, agent_box(settings, tmp_path, edge, gate))
-    assert "Should I press “Sign up”?" in say(conv, "fill this form with my name Yash")
-    assert conv.pending.risk == "high" and conv.pending.fingerprint[0] == "edge"
-    edge.url = "https://evil.example/other"                                # the page changed since it asked
-    assert "window changed" in say(conv, "yes") and not edge.acts

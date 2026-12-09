@@ -1,4 +1,4 @@
-"""Phase 2 check: real VAD + Whisper + Ollama + Piper through the Engine, with recorded speech as the mic.
+"""Phase 2 check: real VAD + Whisper + MausBot (the brain) + Piper through the Engine, with recorded speech as the mic.
 
 Usage: python scripts/voice_loop_check.py [--loud]   (--loud plays replies on the laptop speakers)
 """
@@ -16,9 +16,10 @@ os.environ.setdefault("JARVIS_DATA_DIR", str(ROOT / "data" / "check"))
 import psutil  # noqa: E402
 
 from jarvis.audio import Speaker  # noqa: E402
-from jarvis.components import OllamaLLM, SileroVAD, WhisperSTT, make_tts  # noqa: E402
+from jarvis.components import SileroVAD, WhisperSTT, make_tts  # noqa: E402
 from jarvis.config import Settings  # noqa: E402
 from jarvis.engine import Engine  # noqa: E402
+from jarvis.mausbot import MausBot  # noqa: E402
 from jarvis.testing import ScriptedMic, SilentSpeaker, load_wav16k  # noqa: E402
 from jarvis.tools import Reminders, ToolBox  # noqa: E402
 
@@ -32,9 +33,8 @@ async def main() -> None:
     proc = psutil.Process()
     t = time.perf_counter()
     vad, stt = SileroVAD(), WhisperSTT(settings.get("stt_model"))
-    llm = OllamaLLM(settings.get("ollama_url"), settings.get("llm_model"), settings.get("llm_keep_alive"))
+    brain = MausBot()                    # MAUSBOT_API_URL / MAUSBOT_API_KEY from .env
     tts = make_tts(settings.get("tts_voice"), settings.get("speaking_rate"))
-    await llm.warm()
     print(f"models loaded in {time.perf_counter() - t:.1f}s; backend RSS {proc.memory_info().rss / 1e6:.0f} MB")
 
     tools = ToolBox(settings, Reminders(Path(os.environ["JARVIS_DATA_DIR"]) / "reminders.json"),
@@ -49,7 +49,7 @@ async def main() -> None:
         ("say", (load_wav16k(AUDIO / "wake_time.wav").astype("int32") * 3).clip(-32768, 32767).astype("int16")),
         ("silence", 8.0),
     ]
-    engine = Engine(settings, vad, stt, llm, tts, tools, mic_factory=ScriptedMic,
+    engine = Engine(settings, vad, stt, brain, tts, tools, mic_factory=ScriptedMic,
                     speaker_factory=Speaker if loud else SilentSpeaker)
     await engine.start()
     q = engine.subscribe()

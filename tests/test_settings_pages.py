@@ -8,7 +8,7 @@ from jarvis.browser import BrowserError
 from jarvis.conversation import Conversation, route_all
 from jarvis.tools import (SETTINGS_PAGES, SHELL_FOLDERS, Reminders, ToolBox, _cmd_safe, settings_key)
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from test_conv_iterations import FakeEdge, say
 
 
@@ -121,7 +121,7 @@ def test_open_shell_folder_uses_the_two_literals(tb):
 
 
 def test_the_conversation_says_it_honestly(tb, settings):
-    conv = Conversation(settings, FakeLLM(["no"]), tb)
+    conv = Conversation(settings, FakeBrain(["no"]), tb)
     assert say(conv, "turn on wifi") == "I can't flip it, but I opened Wi-Fi settings for you."
     assert say(conv, "open display settings") == "Opening Display settings."
     assert tb.opened == ["ms-settings:network-wifi", "ms-settings:display"]

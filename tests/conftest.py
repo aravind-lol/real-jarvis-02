@@ -11,30 +11,38 @@ sys.path.insert(0, str(ROOT / "backend"))
 os.environ["JARVIS_DATA_DIR"] = tempfile.mkdtemp(prefix="jarvis-test-")
 os.environ["JARVIS_API_TOKEN"] = ""   # blank, not removed: .env must not fill the real token into tests
 os.environ["GROQ_API_KEY"] = ""   # tests never call the real cloud (and .env can't fill it back in)
-for _k in ("TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"):
-    os.environ[_k] = ""           # nor a real web search
+os.environ["MAUSBOT_API_URL"] = ""   # nor the real brain
+os.environ["MAUSBOT_API_KEY"] = ""
 
 from jarvis import config as _config  # noqa: E402
-from jarvis.interfaces import LLMChunk, Transcript  # noqa: E402
+from jarvis.interfaces import Transcript  # noqa: E402
+from jarvis.mausbot import Reply  # noqa: E402
 
 _config.DEFAULTS["insecure_no_token"] = True   # the API's empty-token mode exists for the test suite only
 
 
-class FakeLLM:
-    """Streams scripted replies word by word."""
+class FakeBrain:
+    """Stands in for MausBot: answers with scripted replies (text, or a Reply) and records every request."""
+
+    configured = True
+    last_state = "done"
 
     def __init__(self, replies=None):
         self.replies = list(replies or [])
-        self.calls: list[list[dict]] = []
+        self.calls: list[str] = []
+        self.threads: list[str | None] = []
 
-    async def stream(self, messages, tools=None):
-        self.calls.append(messages)
-        text = self.replies.pop(0) if self.replies else "Sure. Happy to help with that."
-        for word in text.split(" "):
-            yield LLMChunk(text=word + " ")
+    async def ask(self, text, thread=None, spoken=False):
+        self.calls.append(text)
+        self.threads.append(thread)
+        reply = self.replies.pop(0) if self.replies else "Sure. Happy to help with that."
+        return reply if isinstance(reply, Reply) else Reply(text=reply, thread="thread-1")
 
-    async def complete(self, messages):
-        return "- Talked about testing."
+    async def follow(self, thread):
+        return Reply(state="error", thread=thread)
+
+    def status(self):
+        return {"brain": "mausbot", "configured": True, "state": "done"}
 
 
 class FakeSTT:

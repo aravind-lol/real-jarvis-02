@@ -11,7 +11,6 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -23,13 +22,13 @@ from .browser import EdgeController
 from .audit import Audit
 from .gate import Action, Decision, Gate
 from .hotkey import GlobalHotkey, KillSwitch
-from .components import (LazyTTS, LazyWhisperSTT, OllamaLLM, SileroVAD, SmartTurn, WakeWord, WhisperSTT,
+from .components import (LazyTTS, LazyWhisperSTT, SileroVAD, SmartTurn, WakeWord, WhisperSTT,
                           available_voices)
-from .cloud import CloudLLM, CloudSTT, CloudTTS, groq_key
-from .memory import Memory
+from .cloud import CloudSTT, CloudTTS, groq_key
 from .config import DATA_DIR, ROOT, Settings, api_token
-from .conversation import speakable, system_prompt
+from .conversation import speakable
 from .engine import Engine
+from .mausbot import MausBot
 from .telephony.manager import TelephonyManager
 from .tools import Reminders, ToolBox, ToolResult
 
@@ -44,7 +43,7 @@ class AppState:
     engine: Engine
     tel: TelephonyManager
     reminders: Reminders
-    llm: OllamaLLM
+    brain: MausBot
 
 
 S = AppState()
@@ -59,17 +58,15 @@ def _site_guard(settings: Settings):
     return guard
 
 
-def build(settings: Settings, mic_factory=None, speaker_factory=None, llm=None, stt=None, tts=None, vad_factory=None):
+def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None, stt=None, tts=None, vad_factory=None):
     """Create every component. Arguments allow tests to inject fakes."""
     S.settings = settings
-    S.llm = llm or OllamaLLM(settings.get("ollama_url"), settings.get("llm_model"), settings.get("llm_keep_alive"))
-    cloud = llm is None and mic_factory is None and settings.get("cloud_ai") and groq_key()
+    S.brain = brain or MausBot()                       # the brain: a MausBot bot, through MausBot's Bot API
+    cloud = brain is None and mic_factory is None and settings.get("cloud_ai") and groq_key()
     chat = settings.get("io_mode") == "chat"           # chat mode: no speech models until you switch to voice
     stt = stt or (LazyWhisperSTT if cloud or chat else WhisperSTT)(settings.get("stt_model"))   # load on need
     if cloud:
-        # Groq's free tier in front, the local models behind it (used whenever the cloud can't answer)
-        S.llm = CloudLLM(settings.get("ollama_url"), settings.get("llm_model"), settings.get("llm_keep_alive"),
-                         groq_key(), settings.get("cloud_llm_model"))
+        # Groq's free tier in front, the local speech model behind it (used whenever the cloud can't answer)
         stt = CloudSTT(stt, groq_key(), settings.get("cloud_stt_model"))
     tts = tts or LazyTTS(settings.get("tts_voice"), settings.get("speaking_rate"))
     vad_factory = vad_factory or SileroVAD
@@ -109,20 +106,18 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, llm=None, 
             {"type": "highlight", "rect": list(rect), "label": label, "ttl": 0.55}) if settings.get("highlight_actions") is not False \
             else False
     kwargs = {k: v for k, v in {"mic_factory": mic_factory, "speaker_factory": speaker_factory}.items() if v}
-    if isinstance(S.llm, CloudLLM) and settings.get("cloud_tts"):
+    if cloud and settings.get("cloud_tts"):
         # Orpheus for chat replies; the local voice for command confirmations and when the free limit runs out
         tts = CloudTTS(tts, groq_key(), settings.get("cloud_tts_voice"),
                        kind=lambda: getattr(getattr(S.engine, "conversation", None), "reply_kind", "chat"),
                        cues=lambda: settings.get("voice_cues") is not False)
-    S.memory = Memory(DATA_DIR / "memory.json") if settings.get("memory") is not False else None
-    S.engine = Engine(settings, vad_factory(), stt, S.llm, tts, tools, memory=S.memory, **kwargs)
+    S.engine = Engine(settings, vad_factory(), stt, S.brain, tts, tools, **kwargs)
     S.real_audio = mic_factory is None
     _load_voice_models()
     S.engine.on_io_mode = lambda mode: threading.Thread(target=lambda: (_load_voice_models(), _warm_voice()),
                                                         daemon=True, name="voice-models").start() if mode == "voice" else None
     tools.summarize = S.engine.conversation.summarize
-    S.engine.conversation.say_later = S.engine.say_now          # the guide's next steps, spoken in voice mode
-    S.tel = TelephonyManager(settings, S.llm, stt, tts, vad_factory, S.engine.emit, tools=tools)
+    S.tel = TelephonyManager(settings, S.brain, stt, tts, vad_factory, S.engine.emit, tools=tools)
     S.reminders.on_due = lambda r: (S.engine.emit({"type": "reminder", "reminder": r}),
                                     S.engine.say_now(f"Reminder: {r['text']}."))
     tools.pomodoro.on_phase = _pomodoro_phase
@@ -193,8 +188,6 @@ async def lifespan(app: FastAPI):
         S.kill_switch = KillSwitch(S.settings.get("kill_hotkey") or KillSwitch.DEFAULT, on_kill_chord).start()
         S.engine.emit({"type": "kill_hotkey", "combo": S.kill_switch.active, "error": S.kill_switch.error,
                        "fallback": S.kill_switch.fallback_used})
-    if isinstance(S.llm, OllamaLLM):
-        asyncio.create_task(_warm())
     if getattr(S, "real_audio", False):
         threading.Thread(target=_warm_voice, daemon=True, name="voice-warm").start()
     yield
@@ -207,16 +200,7 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(S.engine.tools.tv.off)    # no TV left playing on top of everything after JARVIS stops
     await S.engine.shutdown()
     S.reminders.stop()
-    if isinstance(S.llm, OllamaLLM):
-        await S.llm.unload()
 
-
-async def _warm():
-    try:
-        await S.llm.warm(system_prompt(S.settings, "local"))
-        S.engine.emit({"type": "llm", "ready": True})
-    except Exception as exc:
-        S.engine.emit({"type": "error", "message": f"Ollama not reachable: {exc}"})
 
 
 app = FastAPI(title="JARVIS Zero", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -293,34 +277,32 @@ async def status():
             "listen_hotkey": getattr(getattr(S, "hotkey", None), "active", None),
             "kill_hotkey": getattr(getattr(S, "kill_switch", None), "active", None),
             "killed": S.gate.killed.is_set(), "looking": _looking(),
-            "llm_ready": await S.llm.health()
-            if isinstance(S.llm, OllamaLLM) else True,
-            "cloud": S.llm.status() if isinstance(S.llm, CloudLLM) else {"cloud": False},
+            "brain": S.brain.status(),
             "voice": {"cloud": isinstance(S.engine.tts, CloudTTS), "last": getattr(S.engine.tts, "last_source", "local"),
                       "cloud_voice": getattr(S.engine.tts, "voice", None)},
             "smart_turn": S.engine.turn_model is not None,
             "models": {"stt": S.settings.get("stt_model"),
-            "llm": S.settings.get("llm_model"), "tts": S.settings.get("tts_voice")}}
+            "tts": S.settings.get("tts_voice")}}
 
 
 @app.get("/api/overlay", dependencies=[Depends(auth)])
 async def overlay():
-    """What the floating bot shows in its status pill: cloud brain or local, and what JARVIS's Edge is playing."""
-    cloud = S.llm.status() if isinstance(S.llm, CloudLLM) else {"cloud": False}
+    """What the floating bot shows in its status pill: whether the brain (MausBot) answers, and what JARVIS's Edge is
+    playing."""
+    brain = S.brain.configured and S.brain.last_state not in ("offline", "refused", "not_set_up")
     edge = getattr(S.engine.tools, "edge", None) if S.engine.tools else None
     playing = await asyncio.to_thread(edge.is_playing) if edge is not None else False
     tv = getattr(S.engine.tools, "tv", None) if S.engine.tools else None
     tv_on = bool(tv is not None and tv.hwnd and tv.window())      # cheap: only the remembered window is checked
-    from .websearch import available
-    return {"cloud": bool(cloud.get("cloud")) and not cloud.get("cloud_paused_for_s"),
-            "io_mode": "voice" if S.engine.voice_on() else "chat", "web": available(S.settings),
+    return {"cloud": brain,
+            "io_mode": "voice" if S.engine.voice_on() else "chat",
             "killed": S.gate.killed.is_set(), "kill_hotkey": getattr(getattr(S, "kill_switch", None), "active", None),
             "looking": _looking(), "screen_reading": S.settings.get("screen_reading") is not False,
             "typing": (getattr(S.engine.conversation, "typing", None) or {}).get("where") or "",
             "tv": {"on": tv_on, "title": tv.showing.get("title", "") if tv_on else ""},
             "memes": S.settings.get("memes") is not False, "companion": S.settings.get("companion") is not False,
             "pomodoro": S.engine.tools.pomodoro.status() if S.engine.tools else None,
-            "cloud_reason": cloud.get("reason") or "", "media": {"playing": playing,
+            "cloud_reason": "" if brain else S.brain.last_state, "media": {"playing": playing,
                                                                   "title": getattr(edge, "playing_title", "") if playing else ""}}
 
 
@@ -386,9 +368,9 @@ async def list_apps(refresh: bool = False):
 
 _RANGES = {"smart_turn_max_ms": (500, 6000), "followup_s": (0, 600), "followup_min_confidence": (0, 1), "echo_coupling": (0, 5), "echo_margin": (1, 20),
            "noise_floor": (0, 0.5), "vad_threshold": (0.05, 0.99), "silence_ms": (150, 5000), "hold_ms": (0, 5000),
-           "max_utterance_s": (2, 120), "history_turns": (1, 50), "speaking_rate": (0.5, 2.0),
-           "edge_debug_port": (0, 65535), "research_pages": (1, 20)}
-_CHOICES = {"io_mode": {"chat", "voice"}, "search_provider": {"auto", "tavily", "brave", "serper"},
+           "max_utterance_s": (2, 120), "speaking_rate": (0.5, 2.0),
+           "edge_debug_port": (0, 65535)}
+_CHOICES = {"io_mode": {"chat", "voice"},
             "app_access": {"list", "any"},
             "mode": {"push_to_talk", "hands_free"}, "activation": {"wake_word", "voice"},
             "cloud_tts_voice": {"troy", "austin", "daniel", "autumn", "diana", "hannah"},
@@ -424,12 +406,12 @@ def _check_allowed_commands(v, bad) -> None:
 # Settings that widen what JARVIS may do. The API never applies them by itself: they wait for a "yes" typed or said
 # in JARVIS (so a stray program or web page with the token still can't loosen the rules).
 # (Also: which apps it may start or control, where it looks for files and shortcuts, which Edge profile it drives,
-# the research notes folder, and who may phone in.)
+# and who may phone in.)
 _PROTECTED = {"allowed_commands", "site_allowlist", "approved_sites", "edge_open_any_site", "desktop_control",
-              "screen_to_cloud", "screen_reading", "guide_cloud_labels", "app_permissions", "app_access", "approved_apps",
-              "shortcut_dirs", "search_dirs", "blocked_shortcuts", "edge_profile", "notes_dir", "browser_control", "research"}
+              "screen_to_cloud", "screen_reading", "app_permissions", "app_access", "approved_apps",
+              "shortcut_dirs", "search_dirs", "blocked_shortcuts", "edge_profile", "browser_control"}
 _TIGHTENING = {"desktop_control", "edge_open_any_site", "screen_to_cloud", "screen_reading",
-               "guide_cloud_labels", "browser_control", "research"}     # turning these OFF needs no question
+               "browser_control"}     # turning these OFF needs no question
 _TEL_PROTECTED = {"sip_lan_enabled", "sip_allowed_ips", "owner_ips", "sip_bind_host", "record_calls"}
 
 
@@ -488,7 +470,7 @@ def _propose_protected(changes: dict) -> str:
 
 def _validate_settings(ch: dict) -> None:
     """Reject values that would break the voice loop (e.g. silence_ms="abc" kills turn detection) or weaken a gate."""
-    from .config import DEFAULTS, PERSONALITIES
+    from .config import DEFAULTS
 
     def bad(msg: str):
         raise HTTPException(400, msg)
@@ -506,8 +488,6 @@ def _validate_settings(ch: dict) -> None:
             number(key, v, *_RANGES[key])
         elif key in _CHOICES and v not in _CHOICES[key]:
             bad(f"{key} must be one of {sorted(_CHOICES[key])}")
-        elif key == "personality" and v not in PERSONALITIES:
-            bad(f"personality must be one of {sorted(PERSONALITIES)}")
         elif key == "wake_word" and not (isinstance(v, str) and re.fullmatch(r"[a-zA-Z]{3,20}", v.strip())):
             bad("wake_word must be one word of 3-20 letters")
         elif key == "stt_model" and v not in _STT_MODELS:
@@ -525,10 +505,6 @@ def _validate_settings(ch: dict) -> None:
                 parse(str(v))
             except ValueError as exc:
                 bad(str(exc))
-        elif key == "ollama_url" and not (isinstance(v, str) and
-                                          re.match(r"^http://(?:127\.0\.0\.1|localhost|\[::1\])(:\d+)?/?$", v)):
-            # the local model gets the whole conversation: it may only ever be this laptop
-            bad("ollama_url must be on this laptop, like http://127.0.0.1:11434")
         elif key == "edge_profile" and not (isinstance(v, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", v)):
             bad("edge_profile must be a short folder name inside data/ (letters, digits and dashes)")
         elif key == "app_permissions":
@@ -632,9 +608,6 @@ async def patch_settings(body: SettingsIn):
         S.engine.sync_io_mode()                             # chat: mic + speaker off; voice: on (models load behind)
     if {"mode", "activation", "wake_engine"} & set(ch):
         await asyncio.to_thread(_load_voice_models)
-    if "llm_model" in ch and isinstance(S.llm, OllamaLLM):
-        S.llm.model = ch["llm_model"]
-        asyncio.create_task(_warm())
     if "output_device" in ch:
         S.engine.speaker.close()
         S.engine.speaker = S.engine._make_speaker()
@@ -661,15 +634,6 @@ async def devices():
 async def voices():
     return {"voices": available_voices()}
 
-
-@app.get("/api/llm-models", dependencies=[Depends(auth)])
-async def llm_models():
-    try:
-        async with httpx.AsyncClient(timeout=3) as c:
-            r = await c.get(S.settings.get("ollama_url") + "/api/tags")
-        return {"models": [m["name"] for m in r.json().get("models", [])]}
-    except Exception:
-        return {"models": [], "error": "Ollama is not running"}
 
 
 @app.post("/api/listen/start", dependencies=[Depends(auth)])
@@ -751,17 +715,17 @@ SUMMARIZE_FILE = ("Summarize this file for someone listening, in two or three sh
 
 @app.post("/api/summarize", dependencies=[Depends(auth)])
 async def summarize_file(body: FileIn):
-    """A text file dropped on the floating bot: summed up and spoken. The text goes only to the model as data, never
-    through the command router, so a file can't make JARVIS do things."""
+    """A text file dropped on the floating bot: summed up and spoken. The text goes only to the brain (MausBot) as data,
+    never through the command router, so a file can't make JARVIS do things."""
     t = body.text.strip()
     if not t:
         raise HTTPException(400, "empty file")
 
     async def go():
         try:
-            summary = await S.llm.complete([{"role": "system", "content": SUMMARIZE_FILE},
-                                            {"role": "user", "content": f"File: {body.name[:120]}\n\n{t[:6000]}"}])
-            summary = speakable(summary.strip().strip('"“”')) or "I couldn't make sense of that file."
+            reply = await S.brain.ask(f"{SUMMARIZE_FILE}\n\nFile: {body.name[:120]}\n\n{t[:6000]}", spoken=True)
+            summary = speakable(reply.text.strip().strip('"“”')) if reply.state == "done" else ""
+            summary = summary or "Sorry, I couldn't sum that file up right now."
         except Exception:
             summary = "Sorry, I couldn't sum that file up right now."
         S.engine.say_now(summary)
@@ -833,7 +797,7 @@ async def conversation(cid: str):
 
 @app.post("/api/test/local", dependencies=[Depends(auth)])
 async def local_test():
-    """Self-test of each local component, with real timings."""
+    """Self-test of each local component and the brain (MausBot), with real timings."""
     out: dict = {}
     t = time.perf_counter()
     clip = await asyncio.to_thread(S.engine.tts.synthesize, "Systems check complete. All local components are online.")
@@ -845,11 +809,12 @@ async def local_test():
     tr = await asyncio.to_thread(S.engine.stt.transcribe, pcm, "")
     out["stt_s"], out["stt_heard"] = round(time.perf_counter() - t, 3), tr.text
     t = time.perf_counter()
-    try:
-        reply = await S.llm.complete([{"role": "user", "content": "Reply with exactly: ready"}])
-        out["llm_s"], out["llm_reply"] = round(time.perf_counter() - t, 3), reply.strip()[:60]
-    except Exception as exc:
-        out["llm_error"] = str(exc)
+    reply = await S.brain.ask("Reply with exactly: ready")
+    out["brain_s"] = round(time.perf_counter() - t, 3)
+    if reply.state == "done":
+        out["brain_reply"] = reply.text[:60]
+    else:
+        out["brain_error"] = reply.state
     S.engine.speaker.play(clip)
     out["played"] = True
     return out

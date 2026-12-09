@@ -15,7 +15,8 @@ from .audio import Microphone, NullSpeaker, Speaker
 from .config import DATA_DIR, Settings
 from .conversation import STRICT_YES, Conversation, looks_incomplete
 from .gate import ABORT
-from .interfaces import LLM, STT, TTS, VAD
+from .interfaces import STT, TTS, VAD
+from .mausbot import MausBot
 from .tools import ToolBox
 
 _SMALL_WORDS = {"of", "the", "a", "an", "to", "by", "in", "on", "and", "for", "my", "i", "it", "is", "at", "me", "so"}
@@ -107,18 +108,18 @@ CLARIFY = ["Sorry, I didn't catch that. Could you say it again?",
 
 
 class Engine:
-    def __init__(self, settings: Settings, vad: VAD, stt: STT, llm: LLM, tts: TTS, tools: ToolBox | None,
+    def __init__(self, settings: Settings, vad: VAD, stt: STT, brain: MausBot, tts: TTS, tools: ToolBox | None,
                  mic_factory: Callable[..., Microphone] = Microphone,
-                 speaker_factory: Callable[..., Speaker] = Speaker, memory=None):
+                 speaker_factory: Callable[..., Speaker] = Speaker):
         self.settings = settings
-        self.memory = memory           # what JARVIS remembers about you across conversations (data/memory.json)
-        self.vad, self.stt, self.llm, self.tts, self.tools = vad, stt, llm, tts, tools
+        self.vad, self.stt, self.brain, self.tts, self.tools = vad, stt, brain, tts, tools
         self.mic_factory, self.speaker_factory = mic_factory, speaker_factory
         self.loop: asyncio.AbstractEventLoop | None = None
         self.speaker: Speaker | None = None
         self.mic: Microphone | None = None
-        self.conversation = Conversation(settings, llm, tools, "local", memory=memory)
+        self.conversation = Conversation(settings, brain, tools, "local")
         self.conversation.notify = self.emit
+        self.conversation.say_later = self.say_now     # MausBot's answers that come after the turn
         self._yes_ignored = False      # hands-free: a risky "yes" with no wake word is ignored once
         self.state = "idle"
         self.listening = False
@@ -724,10 +725,9 @@ class Engine:
 
     def new_conversation(self) -> None:
         self.interrupt()
-        if self.memory:
-            self.memory.drop_recent()  # a new conversation starts a fresh thread; the facts about you stay
-        self.conversation = Conversation(self.settings, self.llm, self.tools, "local", memory=self.memory)
+        self.conversation = Conversation(self.settings, self.brain, self.tools, "local")   # a fresh MausBot thread too
         self.conversation.notify = self.emit
+        self.conversation.say_later = self.say_now
         self.emit({"type": "conversation", "id": self.conversation.id})
 
     def latency_summary(self) -> dict:

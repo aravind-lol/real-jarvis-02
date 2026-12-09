@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS, tone
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS, tone
 from jarvis.engine import Engine, is_hallucination
 from jarvis.testing import ScriptedMic, SilentSpeaker
 
@@ -20,8 +20,8 @@ async def _collect(eng, q, seconds):
     return events
 
 
-def _engine(settings, stt, llm=None, mic=ScriptedMic):
-    return Engine(settings, EnergyVAD(), stt, llm or FakeLLM(["Sounds good."]), FakeTTS(), None,
+def _engine(settings, stt, brain=None, mic=ScriptedMic):
+    return Engine(settings, EnergyVAD(), stt, brain or FakeBrain(["Sounds good."]), FakeTTS(), None,
                   mic_factory=mic, speaker_factory=SilentSpeaker)
 
 
@@ -80,7 +80,7 @@ def test_beep_or_fixed_line_interrupt_keeps_previous_reply(settings):
     """Pressing the hotkey twice (the 2nd press interrupts the beep) must not rewrite the last reply as 'cut off'."""
     async def go():
         ScriptedMic.script = []
-        eng = _engine(settings, FakeSTT(), FakeLLM(["First sentence. Second sentence."]))
+        eng = _engine(settings, FakeSTT(), FakeBrain(["First sentence. Second sentence."]))
         await eng.start()
         eng.submit_text("hello")
         await asyncio.sleep(0.8)  # reply fully played
@@ -98,23 +98,20 @@ def test_beep_or_fixed_line_interrupt_keeps_previous_reply(settings):
 
 
 def test_interrupt_before_any_words_keeps_previous_reply(settings):
-    class SlowLLM(FakeLLM):
-        async def stream(self, messages, tools=None):
-            if len(self.calls) == 0:
-                async for c in super().stream(messages, tools):
-                    yield c
-                return
-            self.calls.append(messages)
-            await asyncio.sleep(5)
-            yield
+    class SlowBrain(FakeBrain):
+        async def ask(self, text, thread=None, spoken=False):
+            if self.calls:
+                self.calls.append(text)
+                await asyncio.sleep(5)                  # the second answer never comes in time
+            return await super().ask(text, thread, spoken)
 
     async def go():
         ScriptedMic.script = []
-        eng = _engine(settings, FakeSTT(), SlowLLM(["All done here."]))
+        eng = _engine(settings, FakeSTT(), SlowBrain(["All done here."]))
         await eng.start()
         eng.submit_text("first")
         await asyncio.sleep(0.5)
-        eng.submit_text("second")   # LLM still thinking
+        eng.submit_text("second")   # the brain still thinking
         await asyncio.sleep(0.1)
         eng.interrupt()
         hist = [m["content"] for m in eng.conversation.history if m["role"] == "assistant"]
@@ -214,7 +211,7 @@ def test_hotkey_while_transcribing_drops_the_stale_request(settings):
 
     async def go():
         ScriptedMic.script = [("silence", 0.2), ("say", tone(0.4)), ("silence", 0.9), ("say", tone(0.5)), ("silence", 2)]
-        eng = _engine(settings, SlowSTT(["old request", "new request"]), FakeLLM(["Old.", "New."]))
+        eng = _engine(settings, SlowSTT(["old request", "new request"]), FakeBrain(["Old.", "New."]))
         await eng.start()
         q = eng.subscribe()
         eng.start_listening()
@@ -231,7 +228,7 @@ def test_hotkey_while_transcribing_drops_the_stale_request(settings):
 def test_reminder_waits_for_the_reply_to_finish(settings):
     async def go():
         ScriptedMic.script = []
-        eng = _engine(settings, FakeSTT(), FakeLLM(["One. Two. Three."]))
+        eng = _engine(settings, FakeSTT(), FakeBrain(["One. Two. Three."]))
         await eng.start()
         q = eng.subscribe()
         eng.submit_text("count to three")
@@ -255,7 +252,7 @@ def test_hotkey_with_mic_off_turns_it_back_off_after_the_reply(settings):
 
     async def go():
         ScriptedMic.script = [("silence", 0.3), ("say", tone(0.5)), ("silence", 3)]
-        eng = _engine(settings, FakeSTT(["what's the weather"]), FakeLLM(["Sunny."]))
+        eng = _engine(settings, FakeSTT(["what's the weather"]), FakeBrain(["Sunny."]))
         await eng.start()
         q = eng.subscribe()
         eng.listen_once()
@@ -279,7 +276,7 @@ def test_hotkey_pauses_playing_video(settings):
     """Ctrl+Alt+J while a video plays in JARVIS's Edge: pause it so the mic can hear the user."""
     import asyncio as _asyncio
 
-    from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+    from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
     from jarvis.engine import Engine
     from jarvis.testing import ScriptedMic, SilentSpeaker
 
@@ -304,7 +301,7 @@ def test_hotkey_pauses_playing_video(settings):
     async def go():
         ScriptedMic.script = [("silence", 1.0)]
         tools = Tools()
-        eng = Engine(settings, EnergyVAD(), FakeSTT(), FakeLLM(), FakeTTS(), None,
+        eng = Engine(settings, EnergyVAD(), FakeSTT(), FakeBrain(), FakeTTS(), None,
                      mic_factory=ScriptedMic, speaker_factory=SilentSpeaker)
         eng.tools = tools
         await eng.start()

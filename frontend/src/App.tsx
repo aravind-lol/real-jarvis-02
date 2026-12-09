@@ -19,7 +19,7 @@ export default function App() {
   const [tel, setTel] = useState<TelephonyStatus | null>(null);
   const [confirmPrompt, setConfirmPrompt] = useState<string | null>(null);
   const [choices, setChoices] = useState<string[] | null>(null);
-  const [llmReady, setLlmReady] = useState(false);
+  const [brainReady, setBrainReady] = useState(false);
   const [error, setError] = useState("");
   type Tab = "voice" | "calls" | "history" | "settings";
   const [tab, setTabState] = useState<Tab>(() => (["voice", "calls", "history", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "voice") as Tab);
@@ -34,7 +34,7 @@ export default function App() {
       setState(s.engine.state);
       setMedian(s.engine.latency || {});
       setTel(s.telephony);
-      setLlmReady(s.llm_ready);
+      setBrainReady(Boolean(s.brain?.configured));
       setSettings(await api("/settings"));
     } catch (e) {
       setError(String(e));
@@ -67,7 +67,6 @@ export default function App() {
         case "emergency_stop": push({ role: "system", text: "EMERGENCY STOP — speech halted, mic off, outgoing calls locked" }); refresh(); break;
         case "call": case "call_transcript": case "telephony": refreshTel(); break;
         case "settings": setSettings(ev.settings); break;
-        case "llm": setLlmReady(ev.ready); break;
         case "hello": setListening(ev.status.listening); setTel(ev.telephony); break;
       }
     }, setOnline);
@@ -87,7 +86,7 @@ export default function App() {
         <div className="brand"><span className={`dot ${online ? "ok" : "bad"}`} /> Spidey</div>
         <div className="badges">
           <span className="badge">LOCAL AUDIO</span>
-          <span className={`badge ${llmReady ? "ok" : "warn"}`}>{llmReady ? "LLM ready" : "LLM loading"}</span>
+          <span className={`badge ${brainReady ? "ok" : "warn"}`}>{brainReady ? "MausBot brain" : "MausBot not set up"}</span>
           <span className={`badge ${listening ? "live" : ""}`}>{listening ? "● Mic on" : "Mic off"}</span>
           {tel?.emergency_locked && <span className="badge bad">Calls locked</span>}
         </div>
@@ -161,8 +160,8 @@ function VoicePanel(p: {
     setTestResult("Running…");
     try {
       const r = await api("/test/local", "POST");
-      setTestResult(r.llm_error ? `LLM error: ${r.llm_error}` :
-        `Voice ${r.tts_s}s · Speech recognition ${r.stt_s}s (heard “${r.stt_heard}”) · LLM ${r.llm_s}s`);
+      setTestResult(r.brain_error ? `MausBot: ${r.brain_error}` :
+        `Voice ${r.tts_s}s · Speech recognition ${r.stt_s}s (heard “${r.stt_heard}”) · MausBot ${r.brain_s}s`);
     } catch (e) { setTestResult(String(e)); }
   };
 
@@ -253,7 +252,7 @@ function VoicePanel(p: {
         {p.latency ? (
           <dl>
             <dt>Speech recognition</dt><dd>{p.latency.stt_s.toFixed(2)} s</dd>
-            <dt>LLM first token</dt><dd>{p.latency.llm_first_token_s.toFixed(2)} s</dd>
+            <dt>Brain first reply</dt><dd>{p.latency.llm_first_token_s.toFixed(2)} s</dd>
             <dt>First sentence ready</dt><dd>{p.latency.first_sentence_s.toFixed(2)} s</dd>
             <dt>Voice synthesis (total)</dt><dd>{p.latency.tts_s.toFixed(2)} s</dd>
             <dt><b>First audio after you stop</b></dt><dd><b>{p.latency.first_audio_s.toFixed(2)} s</b></dd>
@@ -538,11 +537,9 @@ function HistoryPanel() {
 function SettingsPanel({ settings, update }: { settings: Settings; update: (c: Settings) => void }) {
   const [devices, setDevices] = useState<{ inputs: { index: number; name: string }[]; outputs: { index: number; name: string }[] } | null>(null);
   const [voices, setVoices] = useState<string[]>([]);
-  const [models, setModels] = useState<string[]>([]);
   useEffect(() => {
     api("/devices").then(setDevices);
     api("/voices").then((r) => setVoices(r.voices));
-    api("/llm-models").then((r) => setModels(r.models));
   }, []);
   const num = (v: string) => (v === "" ? null : Number(v));
   return (
@@ -571,7 +568,7 @@ function SettingsPanel({ settings, update }: { settings: Settings; update: (c: S
         </label>
       </section>
       <section className="card">
-        <h2>Voice &amp; personality</h2>
+        <h2>Voice</h2>
         <label className="row">Voice
           <select value={settings.tts_voice} onChange={(e) => update({ tts_voice: e.target.value })}>
             {voices.map((v) => <option key={v}>{v}</option>)}
@@ -580,24 +577,12 @@ function SettingsPanel({ settings, update }: { settings: Settings; update: (c: S
         <label className="row">Speaking speed: {Number(settings.speaking_rate).toFixed(2)}×
           <input type="range" min={0.7} max={1.5} step={0.05} value={settings.speaking_rate} onChange={(e) => update({ speaking_rate: Number(e.target.value) })} />
         </label>
-        <label className="row">Personality
-          <select value={settings.personality} onChange={(e) => update({ personality: e.target.value })}>
-            <option value="jarvis">Spidey (dry British wit)</option>
-            <option value="friendly">Friendly</option>
-            <option value="concise">Concise</option>
-          </select>
-        </label>
         <label className="row">Your name
           <input defaultValue={settings.user_name} onBlur={(e) => update({ user_name: e.target.value })} />
         </label>
       </section>
       <section className="card">
         <h2>Models (all local)</h2>
-        <label className="row">Language model (Ollama)
-          <select value={settings.llm_model} onChange={(e) => update({ llm_model: e.target.value })}>
-            {models.map((m) => <option key={m}>{m}</option>)}
-          </select>
-        </label>
         <label className="row">Speech recognition (Whisper)
           <select value={settings.stt_model} onChange={(e) => update({ stt_model: e.target.value })}>
             <option value="tiny.en">tiny.en — fastest</option>

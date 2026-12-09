@@ -8,7 +8,7 @@ import uuid
 import numpy as np
 import pytest
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS, tone
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS, tone
 from jarvis.engine import Engine
 from jarvis.telephony.base import CallState
 from jarvis.telephony.manager import TelephonyManager
@@ -18,7 +18,7 @@ from jarvis.testing import ScriptedMic, SilentSpeaker
 
 async def run_engine(settings, script, stt_texts, llm_replies, seconds, setup=None):
     ScriptedMic.script = script
-    eng = Engine(settings, EnergyVAD(), FakeSTT(stt_texts), FakeLLM(llm_replies), FakeTTS(), None,
+    eng = Engine(settings, EnergyVAD(), FakeSTT(stt_texts), FakeBrain(llm_replies), FakeTTS(), None,
                  mic_factory=ScriptedMic, speaker_factory=SilentSpeaker)
     await eng.start()
     q = eng.subscribe()
@@ -64,7 +64,7 @@ def test_push_to_talk(settings):
 
     async def go():
         ScriptedMic.script = script
-        eng = Engine(settings, EnergyVAD(), FakeSTT(["what's up"]), FakeLLM(["Not much."]), FakeTTS(), None,
+        eng = Engine(settings, EnergyVAD(), FakeSTT(["what's up"]), FakeBrain(["Not much."]), FakeTTS(), None,
                      mic_factory=ScriptedMic, speaker_factory=SilentSpeaker)
         await eng.start()
         q = eng.subscribe()
@@ -85,7 +85,7 @@ def test_push_to_talk(settings):
 # ---------------- telephony ----------------
 def make_manager(settings, replies=None, stt=None):
     events = []
-    mgr = TelephonyManager(settings, FakeLLM(replies or ["Sure thing."]), stt or FakeSTT(), FakeTTS(), EnergyVAD, events.append)
+    mgr = TelephonyManager(settings, FakeBrain(replies or ["Sure thing."]), stt or FakeSTT(), FakeTTS(), EnergyVAD, events.append)
     return mgr, events
 
 
@@ -561,7 +561,7 @@ def test_owner_mode_gives_tools_only_to_owner_ips(settings):
 
     async def go():
         events = []
-        mgr = TelephonyManager(settings, FakeLLM(), FakeSTT(), FakeTTS(), EnergyVAD, events.append, tools=toolbox)
+        mgr = TelephonyManager(settings, FakeBrain(), FakeSTT(), FakeTTS(), EnergyVAD, events.append, tools=toolbox)
         await mgr.start()
         server = mgr.providers["sip_lan"]
         for owner_ips, expect_owner in (([], False), (["10.1.2.0/24"], False), (["127.0.0.1"], True)):
@@ -573,8 +573,7 @@ def test_owner_mode_gives_tools_only_to_owner_ips(settings):
             rt = next(iter(mgr.calls.values()))
             assert rt.call.owner is expect_owner
             assert (rt.conversation.tools is toolbox) is expect_owner
-            if expect_owner:
-                assert "Use a tool only when" in rt.conversation.messages()[0]["content"]
+            assert (rt.conversation.brain is not None) is expect_owner         # only the owner reaches the brain
             await mgr.hangup(rt.call.id)
             assert await _wait(lambda: not mgr.calls, 2)
             phone.close()
@@ -664,7 +663,7 @@ def test_listen_once_needs_no_wake_word(settings):
 
     async def go():
         ScriptedMic.script = [("silence", 0.5), ("say", tone(0.6)), ("silence", 1.5)]
-        eng = Engine(settings, EnergyVAD(), FakeSTT(["open the pod bay doors"]), FakeLLM(["I'm afraid I can't."]), FakeTTS(),
+        eng = Engine(settings, EnergyVAD(), FakeSTT(["open the pod bay doors"]), FakeBrain(["I'm afraid I can't."]), FakeTTS(),
                      None, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker)
         await eng.start()
         q = eng.subscribe()

@@ -29,21 +29,10 @@ def _known_folder(csidl: int, fallback: str) -> str:
     return str(Path.home() / fallback)
 
 
-PERSONALITIES = {
-    "human": ("You are Spidey, an AI companion who lives on this laptop as a little Spider-Man-mask bot and talks like a "
-              "sharp, warm friend: relaxed, curious, playful, a bit witty, and honest. You react to what the person "
-              "actually said the way a person would (amused, impressed, sympathetic, surprised), share a quick opinion "
-              "when asked, and think before you answer."),
-    "jarvis": "You are Spidey, a calm, dry-witted British AI assistant. Polite, efficient, lightly humorous.",
-    "friendly": "You are Spidey, a warm, upbeat AI assistant who sounds like a helpful friend.",
-    "concise": "You are Spidey, a no-nonsense AI assistant. Answer in as few words as possible.",
-}
 
 DEFAULTS: dict = {
     # chat = type and read (no mic, no voice, no speech models in memory: lightest) | voice = talk and hear
     "io_mode": "voice",
-    "web_search": True,                  # look things up online when a search key is in .env (only the query is sent)
-    "search_provider": "auto",           # auto (first key found) | tavily | brave | serper
     "mode": "push_to_talk",              # push_to_talk | hands_free
     "listen_hotkey": "ctrl+alt+j",       # works in any window: press, speak, JARVIS answers (no wake word)
     "activation": "wake_word",           # hands-free trigger: wake_word | voice
@@ -62,12 +51,6 @@ DEFAULTS: dict = {
     "hold_ms": 900,                      # extra wait when the sentence sounds unfinished
     "max_utterance_s": 30,
     "stt_model": "base.en",
-    "llm_model": "llama3.2:3b",
-    "ollama_url": "http://127.0.0.1:11434",
-    "llm_keep_alive": "10m",             # unload after 10 idle minutes to free ~2.3 GB RAM (-1 = keep loaded)
-    "history_turns": 8,
-    "llm_tool_calling": False,           # let the LLM pick tools too (slow + unreliable on 3B CPU models)
-    "personality": "human",
     "user_name": "",
     "tts_voice": "en_GB-northern_english_male-medium",  # most natural fast voice; "kokoro:am_michael" = more human, slower
     "speaking_rate": 1.0,                # 1.0 normal, >1 faster
@@ -97,33 +80,20 @@ DEFAULTS: dict = {
     # Set in the panel's Apps list; anything that widens this waits for your "yes". No choice yet = no clicking/typing.
     "app_permissions": {"notepad.exe": "full", "spotify.exe": "full", "mspaint.exe": "full", "calculatorapp.exe": "full"},
     "app_access": "list",                # list = only the apps above get control | any = every app the gate doesn't block
-    "research": True,                    # "research X": browse many sites in my own Edge, read them, write notes
-    "research_pages": 8,                 # how many pages one research run reads (up to 20)
-    "research_model": "openai/gpt-oss-120b",   # the Groq model that takes the notes (its own free limits, apart from chat)
-    "think_model": "openai/gpt-oss-120b",      # "think harder", the planner and research summaries (reasons before answering)
-    "think_auto": True,                  # hard questions (plans, maths, code, decisions) go to the thinking model by themselves
-    "planner": True,                     # several-step requests are planned and done one step at a time
-    "notes_dir": str(Path(_known_folder(0x05, "Documents")) / "Spidey Notes"),   # where research notes are written
     "kill_hotkey": "ctrl+alt+backspace", # emergency stop: freezes every click and key until you say "resume"
     "insecure_no_token": False,          # tests only: lets the API run with no secret token (never settable by the API)
     "highlight_actions": True,           # draw a ring where JARVIS is about to click (display only; spidey draws it)
-    "picture_board": True,               # "show me a picture of …" (Wikipedia) and "draw …" on spidey's picture board
+    "picture_board": True,               # "show me a picture of …" (Wikipedia) on spidey's picture board
     "mini_tv": True,                     # "play lofi on the TV": a small always-on-top window beside spidey (data/edge-tv)
     "tv_size": "medium",                 # small | medium | large ("make the TV bigger")
     "voice_cues": True,                  # the cloud voice laughs / chuckles / sighs where the reply says "haha", "ugh"…
     "memes": True,                       # reaction memes beside spidey ("stop the memes" turns them off)
     "meme_rate": "sometimes",            # always | sometimes (strong moods, plus about every third reply) | strong
     "companion": True,                   # break nudges, "go to sleep" late at night, a morning hello (spidey)
-    "guide": True,                       # "guide me to …": the floating island points at each next step (never clicks)
-    "guide_cloud_labels": True,          # the guide may send button / menu names (never box contents) to the cloud model
-    "meme_model": "openai/gpt-oss-20b",  # the Groq model that picks memes (its own free limits, apart from chat)
     "screen_reading": True,            # read the current window when asked (UI Automation, then offline OCR); never leaves the laptop
-    "screen_to_cloud": False,          # sending screen contents to a cloud model: off, and only ever by your say-so
-    "cloud_ai": True,                    # use Groq's free tier when GROQ_API_KEY is in .env (local models as backup)
-    "cloud_llm_model": "qwen/qwen3.8-27b",
+    "screen_to_cloud": False,          # sending screen contents to the brain (MausBot): off, and only ever by your say-so
+    "cloud_ai": True,                    # Groq's free speech (hearing, Orpheus voice) when GROQ_API_KEY is in .env
     "cloud_stt_model": "whisper-large-v3-turbo",
-    "memory": True,                      # remember facts about you + the last thread, in data/memory.json (local)
-    "memory_auto": True,                 # pick facts up from chat by itself (else only "remember that…")
     # Names the speech recogniser should expect (people, artists, songs). Add your own in the dashboard settings.
     "name_hints": ["Spidey", "Hanumankind","Run It Up", "Big Dawgs", "Arijit Singh", "Rahul", "Spotify", "Valorant"],
     "smart_turn": True,                  # Pipecat Smart Turn v3: a mid-sentence pause doesn't end your turn
@@ -131,7 +101,6 @@ DEFAULTS: dict = {
     "smart_turn_max_ms": 2500,           # longest it waits through a pause that sounds unfinished
     "cloud_tts": True,                   # Groq's Orpheus voice for chat replies (~100 a day free; local voice after)
     "cloud_tts_voice": "troy",           # troy, austin, daniel (male) · autumn, diana, hannah (female)
-    "cloud_interpret": True,             # messy commands the rules miss are restated by the cloud model, then routed
     "search_dirs": [_known_folder(0x10, "Desktop"), _known_folder(0x05, "Documents"), str(Path.home() / "Downloads")],
     "allowed_commands": {
         "ip address": {"argv": ["ipconfig"], "confirm": False},

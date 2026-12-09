@@ -3,8 +3,8 @@ from datetime import datetime
 
 import pytest
 
-from conftest import FakeLLM
-from jarvis.conversation import Conversation, SentenceChunker, looks_incomplete, route_intent, speakable
+from conftest import FakeBrain
+from jarvis.conversation import Conversation, looks_incomplete, route_intent, speakable
 from jarvis.tools import Reminders, ToolBox, parse_when
 
 
@@ -96,22 +96,6 @@ def test_route_intent(settings, text, expected):
     assert (r[0] if r else None) == expected
 
 
-# ---------- conversation ----------
-def test_chunker_splits_sentences_and_early_comma():
-    c = SentenceChunker()
-    out = []
-    for word in "Well, that's an interesting idea, and honestly it could work. Next part here.".split(" "):
-        out += c.feed(word + " ")  # tokens arrive one by one, as from the model
-    out += c.flush()
-    assert out[0] == "Well, that's an interesting idea,"
-    assert out[1:] == ["and honestly it could work.", "Next part here."]
-    # a lonely one-word tail is never split off ("…idea," + "honestly.")
-    c2, out2 = SentenceChunker(), []
-    for word in "Well, that's an interesting idea, honestly. Next.".split(" "):
-        out2 += c2.feed(word + " ")
-    assert out2[0] == "Well, that's an interesting idea, honestly."
-
-
 def test_speakable_strips_markup():
     assert speakable("**Hi**... there `x`") == "Hi. there x"
     assert speakable("...") == ""
@@ -123,21 +107,21 @@ def test_incomplete_detection():
 
 
 def test_reply_streams_and_remembers(settings, toolbox):
-    conv = Conversation(settings, FakeLLM(["Hello there. Nice to meet you."]), toolbox)
+    conv = Conversation(settings, FakeBrain(["Hello there. Nice to meet you."]), toolbox)
     out = collect(conv.reply("hi"))
     assert out == ["Hello there.", "Nice to meet you."]
     assert conv.history[-1] == {"role": "assistant", "content": "Hello there. Nice to meet you."}
 
 
 def test_tool_route_needs_no_llm(settings, toolbox):
-    llm = FakeLLM()
-    conv = Conversation(settings, llm, toolbox)
+    brain = FakeBrain()
+    conv = Conversation(settings, brain, toolbox)
     out = collect(conv.reply("open notepad"))
-    assert out == ["Opening Notepad."] and llm.calls == []
+    assert out == ["Opening Notepad."] and brain.calls == []
 
 
 def test_confirmation_flow(settings, toolbox):
-    conv = Conversation(settings, FakeLLM(["Done, it's flushed."]), toolbox)
+    conv = Conversation(settings, FakeBrain(["Done, it's flushed."]), toolbox)
     assert collect(conv.reply("flush dns please")) == ["Flush the DNS cache?"]
     assert toolbox.ran == []
     collect(conv.reply("yes"))
@@ -147,22 +131,16 @@ def test_confirmation_flow(settings, toolbox):
 
 
 def test_interruption_keeps_only_heard_part(settings):
-    conv = Conversation(settings, FakeLLM(["One. Two. Three."]), None)
+    conv = Conversation(settings, FakeBrain(["One. Two. Three."]), None)
     collect(conv.reply("count"))
     conv.mark_interrupted(["One."])
     assert conv.history[-1]["content"] == "One. —"
 
 
 def test_phone_channel_cannot_use_tools(settings, toolbox):
-    conv = Conversation(settings, FakeLLM(["I can't do that from a call."]), None, channel="phone")
+    conv = Conversation(settings, FakeBrain(["I can't do that from a call."]), None, channel="phone")
     out = collect(conv.reply("open notepad"))
     assert toolbox.launched == [] and "can't" in out[0]
-    assert "Never say you did any of these" in conv.messages()[0]["content"]
-
-
-def test_prompt_is_transparent_about_ai(settings):
-    conv = Conversation(settings, FakeLLM(), None)
-    assert "You are an AI" in conv.messages()[0]["content"]
 
 
 # ---------- desktop apps + files ----------
@@ -220,7 +198,7 @@ def test_never_runs_scripts(tb):
 
 
 def test_several_matches_ask_which(settings, tb, desktop):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     out = collect(conv.reply("open project"))
     assert "Which one?" in out[-1] and tb.opened == []
     collect(conv.reply("the second one"))
@@ -258,7 +236,7 @@ def test_office_temp_files_hidden(tb, desktop):
 
 
 def test_yes_to_which_one_asks_again(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     collect(conv.reply("open project"))
     assert collect(conv.reply("yes")) == ["Which one? Say first or second."]
     collect(conv.reply("first"))

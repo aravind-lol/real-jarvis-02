@@ -1,20 +1,17 @@
 """27 Oct: the assistant is Spidey now, and it reacts to every turn: a mood at once (spidey acts it out), then a meme
-for the moment in a panel beside spidey. The meme model is a different Groq model from the chat one (its own free
-limits); offline it falls back to a plain reaction picture for the mood. Nothing here touches the network."""
+for the moment in a panel beside spidey: a plain reaction picture for the mood, picked on the laptop. Nothing here
+touches the network, and nothing goes to the brain."""
 import asyncio
 import io
-import json
 
 import httpx
 import pytest
 from PIL import Image
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from jarvis import memes
 from jarvis.board import STORE
-from jarvis.cloud import CloudLLM
-from jarvis.config import PERSONALITIES
-from jarvis.conversation import Conversation, route_all, system_prompt
+from jarvis.conversation import Conversation, route_all
 from jarvis.engine import find_wake_word
 from jarvis.tools import Reminders, ToolBox
 
@@ -23,33 +20,6 @@ def _png(w=600, h=400):
     out = io.BytesIO()
     Image.new("RGB", (w, h), (90, 120, 200)).save(out, "PNG")
     return out.getvalue()
-
-
-# ---------- the model's pick ----------
-def test_parse_pick_cleans_and_fits_the_template():
-    p = memes.parse_pick('Sure! {"t": "drake", "mood": "smug", "c": ["Coffee at 2am https://x.co", '
-                         '"Tea #peace \\u202e", "extra"]} bye')
-    assert p == {"t": "drake", "mood": "smug", "c": ["Coffee at 2am", "Tea"]}
-    p = memes.parse_pick('{"t": "panik_kalm", "mood": "nervous", "c": ["Exam tomorrow"]}')
-    assert p["mood"] == "scared" and p["c"] == ["Exam tomorrow", "", ""]        # unknown mood → the template's own
-    assert memes.parse_pick('{"t": "rickroll", "c": []}') is None
-    assert memes.parse_pick("no json here") is None
-    assert len(memes.parse_pick('{"t": "leo_cheers", "c": ["' + "a" * 300 + '"]}')["c"][0]) <= memes.MAX_CAPTION
-
-
-def test_prompt_lists_every_template_and_avoids_recent_ones():
-    import random
-    text = memes.prompt(["drake", "not_a_template"], random.Random(3))
-    assert all(k in text for k in memes.TEMPLATES)
-    assert text.endswith("Don't use these, they were just shown: drake.")
-    assert "Don't use" not in memes.prompt()
-    assert sum(moment in text for moment, _ in memes.EXAMPLES) == 2         # two random style examples, not all
-
-
-def test_copied_examples_are_caught():
-    assert memes.is_copy({"t": "roll_safe", "c": ["Can't be bored!", "If YouTube is always one word away"]})   # seen live
-    assert memes.is_copy({"t": "drake", "c": ["coffee jitters at 2AM", "something new"]})
-    assert not memes.is_copy({"t": "drake", "c": ["Cold brew", "Chai at the tapri"]})
 
 
 @pytest.mark.parametrize("rate, mood, turn, shown", [
@@ -117,32 +87,6 @@ def test_maker_downloads_once_and_only_pictures(tmp_path):
     assert not list(tmp_path.glob("55311130.*"))
 
 
-# ---------- the side model never pauses the chat ----------
-def test_meme_model_failures_never_pause_the_chat_model():
-    sent = []
-
-    def handler(req):
-        body = json.loads(req.content)
-        sent.append(body)
-        if body["model"] == "openai/gpt-oss-20b":
-            return httpx.Response(429, headers={"retry-after": "30"})
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-    llm = CloudLLM("http://127.0.0.1:1", "llama3.2:3b", "10m", "k")
-    llm.cloud = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
-    assert asyncio.run(llm.cloud_only(msgs, model="openai/gpt-oss-20b")) is None
-    assert llm.breaker.ok()                                       # the chat model is untouched
-    assert sent[0]["reasoning_effort"] == "low" and sent[0]["include_reasoning"] is False
-    assert asyncio.run(llm.cloud_only(msgs)) == "ok" and sent[1]["model"] == llm.cloud_model
-
-
-# ---------- Spidey ----------
-def test_the_assistant_is_called_spidey(settings):
-    assert all(p.startswith("You are Spidey") for p in PERSONALITIES.values())
-    prompt = system_prompt(settings, "local")
-    assert "You are Spidey" in prompt and "JARVIS" not in prompt and "oof" in prompt
-
-
 @pytest.mark.parametrize("heard, woke", [("hey spidey open youtube", True), ("Spidy, what time is it", True),
                                          ("okay speedy play lofi", True), ("there's a spider in my room", False),
                                          ("something spicy for dinner", False)])
@@ -166,23 +110,11 @@ class FakeMaker:
         return _png(60, 40)
 
 
-class MemeLLM(FakeLLM):
-    key = "k"
-
-    def __init__(self, answer):
-        super().__init__()
-        self.answer, self.asked = answer, []
-
-    async def cloud_only(self, messages, max_tokens=80, temperature=0.0, timeout=6.0, model=None):
-        self.asked.append((messages, model))
-        return self.answer
-
-
-def _conv(settings, llm, channel="local", rate="always"):
+def _conv(settings, brain, channel="local", rate="always"):
     settings.update({"meme_rate": rate})
     tools = ToolBox(settings, Reminders(settings.path.parent / "r.json"))
     tools.memes = FakeMaker()
-    conv = Conversation(settings, llm, tools, channel)
+    conv = Conversation(settings, brain, tools, channel)
     events = []
     conv.notify = events.append
     return conv, events
@@ -197,47 +129,41 @@ def _turn(conv, text):
 
 
 def test_a_command_gets_a_mood_then_a_meme(settings):
-    llm = MemeLLM('{"t": "roll_safe", "mood": "smug", "c": ["Can\'t forget water", "If reminders do the remembering"]}')
-    conv, events = _conv(settings, llm)
+    brain = FakeBrain()
+    conv, events = _conv(settings, brain)
     _turn(conv, "remind me in 10 minutes to drink water")
-    kinds = [e["type"] for e in events]
-    assert kinds == ["mood", "meme"]
-    meme = events[-1]
-    assert meme["template"] == "roll_safe" and meme["mood"] == "smug" and STORE.get(meme["id"]) is not None
-    (messages, model), = llm.asked
-    assert model == "openai/gpt-oss-20b" and "THEY SAID: remind me in 10 minutes" in messages[1]["content"]
-    _turn(conv, "remind me in 20 minutes to stretch")
-    assert "Don't use these, they were just shown: roll_safe." in llm.asked[-1][0][0]["content"]
+    assert [e["type"] for e in events] == ["mood", "meme"] and STORE.get(events[-1]["id"]) is not None
+    assert brain.calls == []                               # a meme never asks the brain
 
 
 def test_without_the_cloud_a_reaction_picture_for_the_mood(settings):
-    conv, events = _conv(settings, MemeLLM("not json"))
+    conv, events = _conv(settings, FakeBrain())
     _turn(conv, "remind me in 10 minutes to drink water")
     assert events[-1]["type"] == "meme" and conv.tools.memes.made[-1]["c"] == ["", ""]
 
 
 def test_no_memes_when_off_on_calls_or_typing(settings):
     settings.update({"memes": False})
-    conv, events = _conv(settings, MemeLLM("{}"))
+    conv, events = _conv(settings, FakeBrain())
     _turn(conv, "remind me in 10 minutes to drink water")
-    assert [e["type"] for e in events] == ["mood"] and not conv.llm.asked     # spidey still acts it out; no meme
+    assert [e["type"] for e in events] == ["mood"] and not conv.brain.calls     # spidey still acts it out; no meme
     assert "no more memes" in " ".join(_turn(conv, "stop the memes")).lower() or settings.get("memes") is False
     settings.update({"memes": True})
-    conv, events = _conv(settings, MemeLLM("{}"), channel="phone")
+    conv, events = _conv(settings, FakeBrain(), channel="phone")
     _turn(conv, "hello there friend")
     assert not [e for e in events if e["type"] in ("mood", "meme")]
-    conv, events = _conv(settings, MemeLLM("{}"))
+    conv, events = _conv(settings, FakeBrain())
     conv.typing = {"hwnd": None, "where": "Notepad", "at": 0, "n": 0}
-    llm = conv.llm
+    brain = conv.brain
     try:
         _turn(conv, "my secret diary entry")
     except Exception:
         pass
-    assert not llm.asked and not [e for e in events if e["type"] in ("mood", "meme")]
+    assert not brain.calls and not [e for e in events if e["type"] in ("mood", "meme")]
 
 
 def test_switch_memes_off_and_on(settings):
-    conv, events = _conv(settings, MemeLLM("{}"))
+    conv, events = _conv(settings, FakeBrain())
     _turn(conv, "stop the memes")
     assert settings.get("memes") is False and {"type": "memes", "on": False} in events
     _turn(conv, "memes on")

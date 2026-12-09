@@ -9,8 +9,9 @@ from typing import Callable
 import numpy as np
 
 from ..config import Settings
-from ..conversation import Conversation, system_prompt
-from ..interfaces import LLM, STT, TTS, VAD
+from ..conversation import Conversation
+from ..interfaces import STT, TTS, VAD
+from ..mausbot import MausBot
 from .base import CallSession, CallState, TelephonyProvider
 from .codec import from_phone, to_phone
 from .gate import CostSafetyGate, GateDecision
@@ -20,16 +21,8 @@ from .sip_lan import DEFAULT_ALLOWED, HOTSPOT_PRESETS, Allowlist, SipLanProvider
 
 
 class OwnerPhoneConversation(Conversation):
-    """Owner mode: a phone call that may use the local toolset. Same routing and confirmations as the laptop
-    conversation; the system prompt is the local one (tools allowed) plus a note that this is a phone call."""
-
-    def messages(self) -> list[dict]:
-        msgs = super().messages()
-        if msgs and msgs[0]["role"] == "system":
-            msgs[0] = {"role": "system", "content": system_prompt(self.settings, "local") +
-                       "\n- This conversation is a phone call from the owner's own phone. Keep replies short, and ask "
-                       "before anything risky exactly as you would on the laptop."}
-        return msgs
+    """Owner mode: a phone call that may use the local toolset and the brain (MausBot). Same routing and confirmations
+    as the laptop conversation."""
 
 
 class _CallRuntime:
@@ -45,9 +38,9 @@ class _CallRuntime:
 
 
 class TelephonyManager:
-    def __init__(self, settings: Settings, llm: LLM, stt: STT, tts: TTS, vad_factory: Callable[[], VAD],
+    def __init__(self, settings: Settings, brain: MausBot, stt: STT, tts: TTS, vad_factory: Callable[[], VAD],
                  emit: Callable[[dict], None], tools=None):
-        self.settings, self.llm, self.stt, self.tts = settings, llm, stt, tts
+        self.settings, self.brain, self.stt, self.tts = settings, brain, stt, tts
         self.tools = tools          # local ToolBox; only owner-mode calls ever get it
         self.vad_factory, self.emit = vad_factory, emit
         self.gate = CostSafetyGate()
@@ -161,9 +154,9 @@ class TelephonyManager:
     def _runtime(self, call: CallSession) -> _CallRuntime:
         call.owner = call.direction == "inbound" and self.is_owner(call.peer_ip)
         if call.owner:
-            conv: Conversation = OwnerPhoneConversation(self.settings, self.llm, tools=self.tools, channel="phone")
-        else:
-            conv = Conversation(self.settings, self.llm, tools=None, channel="phone")
+            conv: Conversation = OwnerPhoneConversation(self.settings, self.brain, tools=self.tools, channel="phone")
+        else:   # a caller who isn't the owner never reaches the brain: MausBot can act on this computer
+            conv = Conversation(self.settings, None, tools=None, channel="phone")
         rt = _CallRuntime(call, conv, self.vad_factory())
         self.calls[call.id] = rt
         return rt
@@ -323,7 +316,7 @@ class TelephonyManager:
                     first = False
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # Ollama down / timed out: the caller must not be left in silence
+        except Exception as exc:  # something failed mid-reply: the caller must not be left in silence
             self.emit({"type": "error", "message": f"Call reply failed: {exc}"})
             if rt.call.id in self.calls:
                 await self._speak(rt, "Sorry, I'm having trouble right now. Could you say that again?")

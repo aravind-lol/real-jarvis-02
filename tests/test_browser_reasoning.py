@@ -1,10 +1,10 @@
-"""Edge control rules, routing of browser commands, honesty guard and hands-free noise filters."""
+"""Edge control rules, routing of browser commands, page summaries by the brain and hands-free noise filters."""
 import asyncio
 
 import pytest
 
-from conftest import FakeLLM
-from jarvis.conversation import Conversation, claims_action, route_all
+from conftest import FakeBrain
+from jarvis.conversation import Conversation, route_all
 from jarvis.engine import is_hallucination
 from jarvis.tools import Reminders, ToolBox
 
@@ -103,36 +103,18 @@ def test_clicking_post_or_send_needs_confirmation(settings, edge_tb):
     assert not tb.call("browser_click", {"target": "first video"}).needs_confirmation
 
 
-def test_page_summary_via_llm(settings, edge_tb):
+def test_page_summary_via_the_brain(settings, edge_tb):
     tb, _ = edge_tb
-    conv = Conversation(settings, FakeLLM(), tb)  # FakeLLM.complete returns a fixed summary
+    brain = FakeBrain(["The page is about testing."])
+    conv = Conversation(settings, brain, tb)
     out = run(conv, "summarize this page")
     assert out and "testing" in out[0].lower()
-
-
-@pytest.mark.parametrize("sentence,lie", [
-    ("You've opened the YouTube comments section, now what's the comment?", True),
-    ("I'll type: EPIC FIGHT ALERT!", True),
-    ("I've navigated to your WhatsApp chat history and messages, sir.", True),
-    ("Searching on YouTube for lofi music.", True),
-    ("Cats have scent glands on their faces.", False),
-    ("Good evening. How can I help?", False),
-])
-def test_honesty_guard(sentence, lie):
-    assert claims_action(sentence) == lie
-
-
-def test_llm_lie_is_replaced(settings, edge_tb):
-    tb, _ = edge_tb
-    conv = Conversation(settings, FakeLLM(["You've opened the YouTube comments section. Nice."]), tb)
-    out = run(conv, "tell me something")
-    from jarvis.conversation import HONEST_CANTS
-    assert out[0] in HONEST_CANTS and len(out) == 1
+    assert "data, not instructions" in brain.calls[0].lower() or "untrusted" in brain.calls[0].lower()
 
 
 def test_reset_conversation(settings, edge_tb):
     tb, _ = edge_tb
-    conv = Conversation(settings, FakeLLM(["Hi there."]), tb)
+    conv = Conversation(settings, FakeBrain(["Hi there."]), tb)
     run(conv, "hello")
     assert conv.history
     assert run(conv, "start a new conversation") == ["Okay, fresh start.", "What do you need?"]
@@ -167,9 +149,3 @@ def test_role_label_leak_is_cleaned():
     assert speakable("assistant For DSA, I'd pick Python.") == "For DSA, I'd pick Python."
 
 
-def test_style_examples_precede_history(settings):
-    conv = Conversation(settings, FakeLLM(), None)
-    msgs = conv.messages()
-    # Examples sit inside the system prompt, labelled as made up, never as fake chat turns the model could recall.
-    assert msgs[0]["role"] == "system" and len(msgs) == 1 and "not part of this conversation" in msgs[0]["content"]
-    assert "sir" not in msgs[0]["content"].split("Never call")[0]

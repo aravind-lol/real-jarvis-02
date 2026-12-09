@@ -1,10 +1,9 @@
-"""The clean Edge profile, continuous scrolling, filling fields by label, and the multi-step form agent. Fakes only."""
-import asyncio
+"""The clean Edge profile, continuous scrolling and filling fields by label. Fakes only."""
 import json
 
 import pytest
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from jarvis.browser import BrowserError, EdgeController
 from jarvis.conversation import Conversation, route_all
 from jarvis.tools import Reminders, ToolBox
@@ -57,7 +56,7 @@ def tb(settings, tmp_path):
 
 # ---------- continuous scrolling ----------
 def test_keep_scrolling_until_stop(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert "Say stop" in say(conv, "keep on scrolling")
     assert tb.edge.scrolling
     assert say(conv, "faster") == "Faster." and tb.edge.scroll_speed == "fast"
@@ -92,54 +91,6 @@ def test_fill_by_label(tb):
     assert tb.call("browser_fill", {"field": "country", "value": "India"}).text == "Picked India for Country."
     assert "Please type that one yourself" in tb.call("browser_fill", {"field": "password", "value": "hunter2"}).text
     assert "can't see" in tb.call("browser_fill", {"field": "favourite colour", "value": "red"}).text
-
-
-# ---------- the multi-step agent ----------
-class PlanningLLM(FakeLLM):
-    def __init__(self, plans):
-        super().__init__()
-        self.plans, self.prompts = list(plans), []
-
-    async def cloud_only(self, messages, max_tokens=80):
-        self.prompts.append(messages[0]["content"])
-        return json.dumps(self.plans.pop(0)) if self.plans else None
-
-
-def test_form_agent_fills_then_asks_before_signing_up(settings, tb, tmp_path):
-    from jarvis.memory import Memory
-    mem = Memory(tmp_path / "m.json")
-    mem.add("Their email is yash@example.com", "you")          # memory must NOT reach websites
-    llm = PlanningLLM([{"actions": [{"do": "fill", "id": 1, "value": "Yash"}, {"do": "fill", "id": 2, "value": "yash@example.com"},
-                                    {"do": "select", "id": 3, "value": "India"}, {"do": "check", "id": 4, "value": True},
-                                    {"do": "click", "id": 6}], "status": "continue"}])
-    conv = Conversation(settings, llm, tb, memory=mem)
-    out = say(conv, "fill this form with my name Yash, I live in India")
-    assert "Should I press “Sign up”?" in out and (6, "click", None) not in tb.edge.acts      # not pressed yet
-    assert "yash@example.com" not in llm.prompts[0] and "fill this form with my name Yash" in llm.prompts[0]
-    say(conv, "yes")
-    assert tb.edge.acts[-1] == (6, "click", None)
-
-
-def test_form_agent_asks_for_missing_details_and_carries_on(settings, tb):
-    llm = PlanningLLM([{"actions": [{"do": "fill", "id": 1, "value": "Yash"}], "status": "ask",
-                        "say": "What email should I use?"},
-                       {"actions": [{"do": "fill", "id": 2, "value": "y@x.in"}], "status": "done", "say": "All filled in."}])
-    conv = Conversation(settings, llm, tb)
-    assert say(conv, "fill this form with my name Yash") == "What email should I use?"
-    assert say(conv, "use y@x.in") == "All filled in."
-    assert (2, "fill", "y@x.in") in tb.edge.acts and "More details from them: use y@x.in" in llm.prompts[-1]
-    assert "fill Full name = Yash" in llm.prompts[-1]                                         # remembers what it did
-
-
-def test_form_agent_never_shows_passwords_in_its_notes(settings, tb):
-    llm = PlanningLLM([{"actions": [{"do": "fill", "id": 5, "value": "hunter2"}], "status": "done", "say": "Done."}])
-    conv = Conversation(settings, llm, tb)
-    say(conv, "on this page, log in with password hunter2")
-    assert not any("hunter2" in m.get("content", "") for m in conv.history if m["role"] == "assistant")
-
-
-def test_without_cloud_the_agent_says_so(settings, tb):
-    assert "without the cloud brain" in say(Conversation(settings, FakeLLM(), tb), "fill this form")
 
 
 # ---------- the clean profile ----------

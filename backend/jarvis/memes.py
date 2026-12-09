@@ -1,8 +1,7 @@
 """Spidey's meme reactions: after every reply, a meme that fits the moment pops up in a small panel beside spidey.
 
-The cloud model (a different Groq model from the chat one, so the chat keeps its own free per-minute budget) picks one
-of the templates below and writes short captions about what you're talking about. Without the cloud (offline, or its
-free limit reached) a mood is guessed from the words and a matching template is shown as a plain reaction picture.
+A mood is guessed from the words (nothing is sent anywhere) and a matching template is shown as a plain reaction
+picture.
 
 Templates come from Imgflip's public list of popular memes (api.imgflip.com/get_memes: no key, no account), are
 downloaded once from i.imgflip.com only, checked as real pictures and kept in data/memes. Captions are drawn here on
@@ -20,18 +19,16 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .board import clean_text
 
 LIST_URL = "https://api.imgflip.com/get_memes"
 UA = "JARVIS-Zero/1.0 (personal desktop assistant, single user)"
 MAX_BYTES = 6_000_000
 OUT_MAX = 520                      # the finished meme's longest side, in pixels
-MAX_CAPTION = 60
 
 MOODS = ("happy", "laughing", "excited", "proud", "love", "sad", "tired", "annoyed", "confused", "surprised",
          "thinking", "smug", "scared", "awkward", "bored", "agree", "disagree", "waiting", "chaos", "wholesome")
 
-# key: (Imgflip template id, layout, moods it fits, when to use it, as told to the model)
+# key: (Imgflip template id, layout, moods it fits, when to use it)
 # layouts: "tb" = top/bottom captions over the picture; "right2" = two rows, text on the right half (Drake);
 # "left3" / "left4" = three / four rows, text on the left half (Panik Kalm Panik, Expanding Brain)
 TEMPLATES: dict[str, tuple[str, str, tuple[str, ...], str]] = {
@@ -76,56 +73,6 @@ _BOXES = {"right2": [(0.52, 0.02, 0.46, 0.46), (0.52, 0.52, 0.46, 0.46)],
           "left4": [(0.02, i / 4 + 0.01, 0.48, 1 / 4 - 0.02) for i in range(4)]}
 SLOTS = {"tb": 2, "right2": 2, "left3": 3, "left4": 4}
 
-PICK_PROMPT = (
-    "You are Spidey's meme sense. Spidey is a friendly AI that lives on someone's laptop as a little Spider-Man mask "
-    "and reacts to conversations like a funny friend sending a meme. Pick the ONE template that fits the moment best and "
-    "write captions about what they're actually talking about.\n"
-    "Write it like a meme people really share: short (at most 7 words a caption), punchy, relatable, often from their "
-    "point of view (me, my brain, my code), with a funny twist. For two-row and multi-row templates the captions are just "
-    "the things themselves: never write words like 'rejecting', 'loving', 'plain', 'fancy' or 'panik'. Never just repeat "
-    "the conversation back. Be kind: never mock the person, no slurs, nothing adult, no emojis, hashtags or links.\n"
-    "Examples of the style (never copy their captions):\n{examples}\n"
-    "For a plain command, joke about the situation behind it (waiting, procrastinating, being lazy, needing a break), "
-    "never Spidey's own reply words.\n"
-    "Templates (key: when it fits [how many captions]):\n{templates}\n"
-    "Moods: " + ", ".join(MOODS) + "\n"
-    'Reply with ONLY JSON: {{"t": "<template key>", "mood": "<mood>", "c": ["caption", ...]}}')
-
-# Two of these go into each request, picked at random: with a fixed set the model sent the "open youtube" example back
-# word for word whenever someone said "open youtube" (seen live 27 Oct). Copies of any of them are thrown away.
-EXAMPLES = [
-    ("exam tomorrow, not started", {"t": "panik_kalm", "mood": "scared",
-                                    "c": ["Exam tomorrow", "Only three topics matter", "I haven't opened the book"]}),
-    ("fixed a bug after 6 hours", {"t": "hide_the_pain", "mood": "tired", "c": ["Fixed it after 6 hours", "It was one typo"]}),
-    ("open spotify", {"t": "roll_safe", "mood": "smug", "c": ["Can't hear my problems", "If the music is louder"]}),
-    ("set a timer for 10 minutes", {"t": "waiting_skeleton", "mood": "waiting",
-                                    "c": ["Me after setting a 10 minute timer", "Still waiting"]}),
-    ("which is better, tea or coffee", {"t": "drake", "mood": "smug", "c": ["Coffee jitters at 2am", "Tea and inner peace"]}),
-    ("my phone fell in water", {"t": "this_is_fine", "mood": "chaos", "c": ["Phone's in rice", "Everything is fine"]}),
-    ("finally got the job", {"t": "leo_cheers", "mood": "proud", "c": ["Months of applying", "Worth every rejection"]}),
-]
-
-
-def _norm(c: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", c.lower()).strip()
-
-
-_EXAMPLE_CAPTIONS = {_norm(c) for _, ex in EXAMPLES for c in ex["c"]} | {
-    _norm("Can't be bored"), _norm("If YouTube is always one word away")}      # an older example, seen copied live
-
-
-def is_copy(pick: dict) -> bool:
-    """The model sent one of the style examples back instead of writing its own."""
-    return any(_norm(c) in _EXAMPLE_CAPTIONS for c in pick.get("c") or [] if c)
-
-
-def prompt(avoid: list[str] | tuple = (), rng: random.Random | None = None) -> str:
-    """avoid = templates shown lately (so it doesn't send the same meme every time)."""
-    lines = [f"{k}: {use} [{SLOTS[layout]}]" for k, (_, layout, _, use) in TEMPLATES.items()]
-    examples = "\n".join(f"{moment} -> {json.dumps(ex)}" for moment, ex in (rng or random).sample(EXAMPLES, 2))
-    text = PICK_PROMPT.format(templates="\n".join(lines), examples=examples)
-    keys = [k for k in avoid if k in TEMPLATES]
-    return text + (f"\nDon't use these, they were just shown: {', '.join(keys)}." if keys else "")
 
 
 # How often a meme pops up (setting meme_rate). Spidey still acts out every mood; this is only the meme panel.
@@ -151,33 +98,6 @@ MOMENTS = {
     "break_done": ("My study break is over, back to work", "Break's over, back at it. You've got this.", "thinking"),
     "guide_done": ("I finished doing something on my laptop with Spidey pointing the way", "Done! You did it.", "proud"),
 }
-
-
-def parse_pick(text: str) -> dict | None:
-    """The model's answer → {"t", "mood", "c"} with a known template, a known mood and safe short captions."""
-    m = re.search(r"\{.*\}", text or "", re.S)
-    if not m:
-        return None
-    try:
-        d = json.loads(m.group(0))
-    except ValueError:
-        return None
-    key = str(d.get("t") or "").strip().lower()
-    if key not in TEMPLATES:
-        return None
-    _, layout, moods, _ = TEMPLATES[key]
-    mood = str(d.get("mood") or "").strip().lower()
-    mood = mood if mood in MOODS else moods[0]
-    raw = d.get("c") if isinstance(d.get("c"), list) else []
-    caps = [_caption(c) for c in raw[:SLOTS[layout]]]
-    caps += [""] * (SLOTS[layout] - len(caps))
-    return {"t": key, "mood": mood, "c": caps}
-
-
-def _caption(c) -> str:
-    c = clean_text(str(c or ""), MAX_CAPTION)
-    c = re.sub(r"(?:https?://|www\.)\S+|#\w+|[\"“”]", "", c)     # no links, hashtags or stray quotes
-    return re.sub(r"\s+", " ", c).strip(" '")
 
 
 # ---- a mood from the words alone (no cloud): spidey reacts at once, and it's the meme when the cloud can't help ----

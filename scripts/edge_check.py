@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from jarvis.browser import EdgeController  # noqa: E402
-from jarvis.components import OllamaLLM  # noqa: E402
 from jarvis.config import DATA_DIR, Settings  # noqa: E402
 from jarvis.conversation import Conversation  # noqa: E402
+from jarvis.mausbot import MausBot  # noqa: E402
 from jarvis.tools import Reminders, ToolBox  # noqa: E402
 
 STEPS = [
@@ -37,8 +37,7 @@ async def main() -> None:
     settings = Settings()
     edge = EdgeController(DATA_DIR / settings.get("edge_profile"), settings.get("edge_debug_port"))
     tools = ToolBox(settings, Reminders(DATA_DIR / "reminders-check.json"), edge=edge)
-    llm = OllamaLLM(settings.get("ollama_url"), settings.get("llm_model"), settings.get("llm_keep_alive"))
-    conv = Conversation(settings, llm, tools)
+    conv = Conversation(settings, MausBot(), tools)
     for text, wait in STEPS:
         t = time.perf_counter()
         reply = " ".join([s async for s in conv.reply(text)])

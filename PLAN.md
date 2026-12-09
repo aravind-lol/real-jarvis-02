@@ -24,7 +24,7 @@ backend/jarvis/
   audio/      capture (sounddevice 16 kHz mono frames) · playback (interruptible)
   vad.py      Silero VAD (ONNX, CPU)
   stt.py      faster-whisper (base.en, int8, CPU)
-  llm.py      Ollama streaming chat (llama3.2:3b, kept warm)
+  mausbot.py  the brain: a MausBot bot, through MausBot's Bot API (was Ollama, removed)
   tts.py      Piper (local ONNX voice)
   engine.py   state machine: idle → listening → thinking → speaking; barge-in; turn detection
   tools/      explicit tool registry with allowlists and a confirmation gate
@@ -33,7 +33,7 @@ backend/jarvis/
 frontend/     React + TypeScript dashboard (Vite)
 ```
 
-Each component sits behind a small interface (`VAD`, `STT`, `LLM`, `TTS`, `TelephonyProvider`) so it can be swapped.
+Each component sits behind a small interface (`VAD`, `STT`, `TTS`, `TelephonyProvider`) so it can be swapped; the brain is the MausBot adapter.
 
 ## Checklist
 

@@ -1,5 +1,4 @@
 """Integration tests against the real local models. Run with network-blocking env vars to prove offline use."""
-import asyncio
 import os
 
 import numpy as np
@@ -65,7 +64,7 @@ def test_kokoro_offline():
     took = time.perf_counter() - t
     assert clip.dtype == np.int16 and len(clip) / tts.sample_rate > 1.0
     assert np.abs(clip.astype(np.int32)).max() > 1000      # real audio, not silence
-    assert took < 5.0                                       # generous: CPU may be shared with the LLM
+    assert took < 5.0                                       # generous: the CPU may be busy
     tts.set_rate(1.5)
     assert len(tts.synthesize("Good evening, the weather looks fine.")) < len(clip)
     assert len(tts.synthesize("🙂 ** `` —")) == 0  # nothing speakable (a bare link is now said as its site name)
@@ -79,19 +78,3 @@ def test_make_tts_falls_back_to_piper(monkeypatch, tmp_path):
     assert len(tts.synthesize("Fallback voice works.")) > 0
 
 
-def test_ollama_local_streaming():
-    from jarvis.components import OllamaLLM
-    llm = OllamaLLM("http://127.0.0.1:11434", "llama3.2:3b")
-
-    async def go():
-        if not await llm.health():
-            pytest.skip("Ollama not running or model missing")
-        text = ""
-        try:
-            async for chunk in llm.stream([{"role": "user", "content": "Say the word ready."}]):
-                text += chunk.text
-        finally:
-            await llm.unload()                  # don't leave 2.3 GB in RAM after a test run
-        return text
-
-    assert "ready" in asyncio.run(go()).lower()

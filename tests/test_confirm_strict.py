@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
 from jarvis.audit import Audit
 from jarvis.conversation import STRICT_YES, YES, Conversation
 from jarvis.gate import Gate
@@ -34,7 +34,7 @@ def box(settings, tmp_path):
 
 @pytest.fixture
 def conv(settings, box):
-    c = Conversation(settings, FakeLLM(), box)
+    c = Conversation(settings, FakeBrain(), box)
     c.clock = Clock()
     return c
 
@@ -175,7 +175,7 @@ def test_hands_free_risky_yes_without_the_wake_word_is_ignored_once(settings, bo
     from jarvis.testing import ScriptedMic, SilentSpeaker
     import numpy as np
     settings.update({"mode": "hands_free", "activation": "wake_word", "wake_engine": False})
-    eng = Engine(settings, EnergyVAD(), FakeSTT(["yes", "yes"]), FakeLLM(), FakeTTS(), box,
+    eng = Engine(settings, EnergyVAD(), FakeSTT(["yes", "yes"]), FakeBrain(), FakeTTS(), box,
                  mic_factory=ScriptedMic, speaker_factory=SilentSpeaker)
     eng.speaker = SilentSpeaker(16000, None)
     started = []

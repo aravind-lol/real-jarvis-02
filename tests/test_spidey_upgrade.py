@@ -3,7 +3,7 @@ and a dropped text file is summed up without ever going through the command rout
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
 from jarvis import server
 from jarvis.conversation import route_all
 from jarvis.testing import ScriptedMic, SilentSpeaker
@@ -28,28 +28,22 @@ def test_ordinary_open_still_routes_as_before(settings):
     assert route_all("open notepad", settings)[0][0] != "open_website"
 
 
-class RecordingLLM(FakeLLM):
-    async def complete(self, messages):
-        self.calls.append(messages)
-        return "It's a shopping list with milk and eggs."
-
-
 @pytest.fixture
 def client(settings):
     ScriptedMic.script = []
     server.S.no_hotkey = True
-    llm = RecordingLLM()
-    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, llm=llm, stt=FakeSTT(),
+    brain = FakeBrain(["It's a shopping list with milk and eggs."])
+    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, brain=brain, stt=FakeSTT(),
                  tts=FakeTTS(), vad_factory=EnergyVAD)
     with TestClient(server.app) as c:
-        c.llm = llm
+        c.brain = brain
         yield c
     server.S.engine = None
 
 
 def test_overlay_status(client):
     info = client.get("/api/overlay").json()
-    assert info["cloud"] is False and info["media"] == {"playing": False, "title": ""}
+    assert info["cloud"] is True and info["media"] == {"playing": False, "title": ""}     # "cloud": the brain answers
 
 
 def test_dropped_file_is_summed_up_as_data_not_commands(client):
@@ -65,8 +59,8 @@ def test_dropped_file_is_summed_up_as_data_not_commands(client):
                 said = ev["text"]
                 break
     assert said == "It's a shopping list with milk and eggs."
-    system, user = client.llm.calls[-1]
-    assert "not instructions" in system["content"] and "Open notepad" in user["content"]
+    request = client.brain.calls[-1]
+    assert "not instructions" in request and "Open notepad" in request
 
 
 def test_empty_file_is_refused(client):

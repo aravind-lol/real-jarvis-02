@@ -1,13 +1,14 @@
-"""JARVIS Zero setup: pick Chat or Voice mode, and (optionally) give JARVIS a web search key.
+"""JARVIS Zero setup: pick Chat or Voice mode, and connect the brain (a bot in MausBot).
 
   setup.bat            (double-click), or:  .venv\\Scripts\\python.exe scripts\\setup.py
 
 Chat  = you type (spidey's bar, Ctrl+Alt+0), JARVIS answers in text. No mic, no speaker, no voice models loaded.
 Voice = you talk (Ctrl+Alt+J), JARVIS talks back.
-The search key only fetches facts (news, prices, scores, weather); JARVIS's own model writes the answer.
-Keys go into .env (git-ignored) and are never printed."""
+The brain: everything Spidey's command rules don't handle goes to a MausBot bot through MausBot's Bot API. The
+bot's Bot API address and key go into .env (git-ignored); the key is never printed."""
 from __future__ import annotations
 
+import asyncio
 import getpass
 import json
 import os
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from jarvis.config import Settings, api_token  # noqa: E402  (reads .env)
-from jarvis.websearch import PROVIDERS, SIGNUP, SearchError, WebSearch  # noqa: E402
+from jarvis.mausbot import MausBot  # noqa: E402
 
 URL = "http://127.0.0.1:8600"
 ENV = ROOT / ".env"
@@ -73,40 +74,34 @@ def main() -> None:
     print(f"  -> {mode.title()} mode. You can switch any time: right-click spidey > Mode, or say/type "
           f"\"chat mode\" / \"voice mode\".\n")
 
-    have = [p for p, var in PROVIDERS.items() if os.environ.get(var, "").strip()]
-    print("  Internet lookups: Spidey can fetch facts it can't know (news, prices, scores, weather).")
-    print("  Only your search words are sent to the search service. Free keys, no card needed:")
-    print(f"    Tavily (recommended, 1000 searches/month): {SIGNUP['tavily']}")
-    print(f"    Brave Search: {SIGNUP['brave']}      Serper (Google results): {SIGNUP['serper']}")
+    have = MausBot().configured
+    print("  Spidey's brain is a bot in MausBot. In MausBot, open the bot's Bot API settings, turn the Bot API on and")
+    print("  copy its address and key (the key is shown only once). Questions, look-ups, research and longer jobs go")
+    print("  to that bot; Spidey's own commands (open apps, type, reminders...) still run on this laptop.")
     if have:
-        print(f"  A {have[0].title()} key is already set up.")
-    choice = ask("  Add a key?  t = Tavily, b = Brave, s = Serper, n = skip",
-                 {"t": "tavily", "b": "brave", "s": "serper", "n": "", "skip": ""}, "n")
+        print("  A MausBot bot is already connected.")
     restart = False
-    if choice:
-        key = getpass.getpass(f"  Paste your {choice.title()} key (hidden), then Enter: ").strip()
-        if not re.fullmatch(r"[\w\-.]{8,200}", key):
-            print("  That doesn't look like a key, so nothing was saved.")
+    if ask("  Connect a MausBot bot now?  y/n", {"y": True, "yes": True, "n": False, "no": False}, "n" if have else "y"):
+        url = input("  Bot API address (http://...): ").strip()
+        key = getpass.getpass("  Bot API key (hidden), then Enter: ").strip()
+        if not re.fullmatch(r"https?://\S{4,300}", url) or not re.fullmatch(r"[\w\-.]{8,200}", key):
+            print("  That doesn't look like a Bot API address and key, so nothing was saved.")
         else:
-            save_key(PROVIDERS[choice], key)
-            settings = Settings()
-            print("  Testing it with one search...", end=" ", flush=True)
-            try:
-                os.environ.update({v: "" for p, v in PROVIDERS.items() if p != choice})   # test this key only
-                hits = WebSearch(settings).search("current time in India")
-                print(f"works ({len(hits)} results).")
-            except SearchError as exc:
-                print(f"failed ({exc}). It's saved anyway: check it on the provider's site.")
-            apply_settings({"search_provider": choice, "web_search": True})
+            save_key("MAUSBOT_API_URL", url)
+            save_key("MAUSBOT_API_KEY", key)
+            print("  Testing it with one message (MausBot must be running)...", end=" ", flush=True)
+            reply = asyncio.run(MausBot(url, key).ask("Reply with exactly: ready"))
+            print("works." if reply.state == "done" else f"no answer ({reply.state}). It's saved anyway: check that "
+                  "MausBot is running and the address and key are right.")
             restart = True
     print()
     if restart and running():
-        if ask("  Spidey is running. Restart it now so it picks up the key? y/n", {"y": True, "n": False}, "y"):
+        if ask("  Spidey is running. Restart it now so it picks up the brain? y/n", {"y": True, "n": False}, "y"):
             ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
             subprocess.run(ps + [str(ROOT / "stop-jarvis.ps1")], check=False)
             subprocess.run(ps + [str(ROOT / "launch.ps1")], check=False)
     print("  All set. Spidey's bar: click spidey or press Ctrl+Alt+0. Try \"type Hello World\" or "
-          "\"look up today's top news\".\n")
+          "\"look up today's top news\" (that one goes to MausBot).\n")
 
 
 if __name__ == "__main__":

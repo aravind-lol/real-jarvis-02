@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
 from jarvis import server
 from jarvis.gate import Action
 from jarvis.testing import ScriptedMic, SilentSpeaker
@@ -18,7 +18,7 @@ from jarvis.tools import Reminders, ToolBox
 def client(settings):
     ScriptedMic.script = []
     server.S.no_hotkey = True
-    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, llm=FakeLLM(), stt=FakeSTT(),
+    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, brain=FakeBrain(), stt=FakeSTT(),
                  tts=FakeTTS(), vad_factory=EnergyVAD)
     with TestClient(server.app) as c:
         yield c
@@ -209,7 +209,7 @@ def test_desktop_errors_are_spoken_as_they_are(box):
 
 # ---------- logs hold lengths, not typed text ----------
 def test_conversation_log_lines_hide_typed_text(settings, box, tmp_path, monkeypatch):
-    from conftest import FakeLLM as LLM
+    from conftest import FakeBrain
     from jarvis import conversation as convmod
     from jarvis.conversation import Conversation, _safe_args
     assert json.loads(_safe_args({"text": "hunter2", "value": "abc", "target": "Play"})) == {
@@ -217,7 +217,7 @@ def test_conversation_log_lines_hide_typed_text(settings, box, tmp_path, monkeyp
     monkeypatch.setattr(convmod, "DATA_DIR", tmp_path)
     settings.update({"save_conversations": True})
     from test_conv_iterations import say
-    conv = Conversation(settings, LLM(), box)
+    conv = Conversation(settings, FakeBrain(), box)
     say(conv, "type hunter2 in the search bar")
     log = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "conversations").glob("*.jsonl"))
     tool_lines = [json.loads(x) for x in log.splitlines() if json.loads(x)["role"] == "tool"]

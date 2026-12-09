@@ -1,34 +1,10 @@
-"""Memory diet: with the cloud in front, the local backups (Ollama model, Whisper, wake word) load only when needed."""
-import asyncio
+"""Memory diet: with the cloud in front, the local backups (Whisper, wake word) load only when needed."""
 
-import httpx
 import numpy as np
 
 from jarvis import components, server
-from jarvis.cloud import CloudLLM
 from jarvis.components import LazyWhisperSTT
 from jarvis.interfaces import Transcript
-
-
-def _llm_with(calls: list, key: str) -> CloudLLM:
-    def handler(req: httpx.Request) -> httpx.Response:
-        calls.append(req.url.path)
-        return httpx.Response(200, json={"models": []} if req.url.path == "/api/tags" else {"message": {}})
-    llm = CloudLLM("http://127.0.0.1:11434", "llama3.2:3b", "10m", key)
-    llm.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return llm
-
-
-def test_cloud_warm_only_checks_ollama():
-    calls = []
-    asyncio.run(_llm_with(calls, "gsk_test").warm("system"))
-    assert calls == ["/api/tags"]                          # no /api/chat: the 2.8 GB model stays on disk
-
-
-def test_without_cloud_key_warm_loads_local_model():
-    calls = []
-    asyncio.run(_llm_with(calls, "").warm("system"))
-    assert calls == ["/api/chat"]
 
 
 def test_lazy_whisper_loads_on_first_transcript(monkeypatch):
@@ -66,11 +42,6 @@ def test_wake_word_only_loads_in_wake_word_mode(monkeypatch):
     server.S.settings.update(mode="hands_free", activation="wake_word")
     server._load_wake_word()
     assert server.S.engine.wake_model == "model"
-
-
-def test_local_model_never_parks_forever_by_default():
-    from jarvis.components import OllamaLLM
-    assert OllamaLLM("http://127.0.0.1:11434", "llama3.2:3b").keep_alive == "10m"
 
 
 def test_piper_gives_scratch_memory_back_after_each_sentence():

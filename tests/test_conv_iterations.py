@@ -4,8 +4,8 @@ from datetime import datetime
 
 import pytest
 
-from conftest import FakeLLM
-from jarvis.conversation import Conversation, is_robotic, maybe_math, pick_choice, route_all
+from conftest import FakeBrain
+from jarvis.conversation import Conversation, maybe_math, pick_choice, route_all
 from jarvis.tools import Reminders, ToolBox, parse_when
 
 
@@ -91,7 +91,7 @@ def test_bare_clock_time_means_the_next_one():
 
 
 def test_reminder_follow_up_half_hour(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert say(conv, "remind me to submit the assignment") == "Sure, what time?"
     assert "in half an hour" in say(conv, "in half an hour")
 
@@ -108,15 +108,16 @@ def test_honest_cant_with_offer(settings, tb, text, offer_url):
 
 
 def test_cant_offer_opens_on_yes(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert "can't read" in say(conv, "can you read my whatsapp messages")
     say(conv, "yes")
     assert tb.edge_log[-1] == ("open", "https://web.whatsapp.com")
 
 
-def test_weather_offer_keeps_the_city(settings, tb):
-    steps = route_all("what's the weather in delhi", settings, tb.find_app)
-    assert steps[0][1]["offer"] == ("web_search", {"query": "weather in delhi"})
+def test_live_facts_go_to_the_brain(settings, tb):
+    assert route_all("what's the weather in delhi", settings, tb.find_app) == \
+        [("web_answer", {"query": "what's the weather in delhi"})]                 # web_answer: handed to MausBot
+    assert route_all("convert 100 dollars to rupees", settings, tb.find_app)[0][0] == "web_answer"
 
 
 @pytest.mark.parametrize("text", ["open my email", "open whatsapp", "type check my messages",
@@ -128,13 +129,6 @@ def test_cant_rules_do_not_steal_commands_or_chat(settings, tb, text):
 
 def test_divide_by_zero_is_answered():
     assert maybe_math("what is 100 divided by 0") == "You can't divide by zero. It's undefined."
-
-
-def test_robotic_self_descriptions_are_dropped(settings, tb):
-    assert is_robotic("Sorry, I'm a text-based AI,") and is_robotic("I can only respond to what you type.")
-    assert not is_robotic("I'm an AI, running locally on your laptop.")
-    conv = Conversation(settings, FakeLLM(["I'm just a chat window. Python is easier to start with."]), tb)
-    assert say(conv, "which is easier") == "Python is easier to start with."
 
 
 def test_pick_choice_ignores_ruled_out_and_ambiguous():
@@ -150,7 +144,7 @@ def test_ambiguous_name_keeps_the_question_open(settings, tb, tmp_path):
     for n in ["motion-graphic.png", "fix-motion-blur.png"]:
         (d / n).write_text("x")
     settings.update({"search_dirs": [str(d)]})
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert "Which one" in say(conv, "open motion")
     assert say(conv, "It's not motion, it's motion.") == "Which one? Say first or second."
     say(conv, "second")
@@ -164,26 +158,6 @@ def test_exact_folder_name_is_offered_alone(settings, tb, tmp_path):
     settings.update({"search_dirs": [str(d)]})
     r = tb.call("open_file", {"query": "munder difflin folder"})
     assert not r.choices and r.confirm_prompt.startswith("Open Munder Difflin, the folder")
-
-
-# ---------- iteration 2 ----------
-def test_style_examples_are_not_fake_history(settings):
-    conv = Conversation(settings, FakeLLM(), None)
-    conv.history.append({"role": "user", "content": "my name is yash"})
-    msgs = conv.messages()
-    assert [m["role"] for m in msgs] == ["system", "user"]       # "i'm so tired today" is not something they said
-    assert "i'm so tired today" in msgs[0]["content"] and "not part of this conversation" in msgs[0]["content"]
-
-
-def test_phone_prompt_has_no_edge_examples(settings):
-    from jarvis.conversation import system_prompt
-    assert "Edge" not in system_prompt(settings, "phone").split("Examples of how you sound")[1]
-
-
-def test_model_is_named_for_speech(settings):
-    from jarvis.conversation import system_prompt
-    p = system_prompt(settings, "local")
-    assert "Meta's Llama 3.2 model" in p and "llama3.2:3b" not in p
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -223,7 +197,7 @@ def test_file_search_offers_to_open(settings, tb, tmp_path):
     (d / "GenCV.pdf").write_text("x")
     (d / "GenCV.docx").write_text("x")
     settings.update({"search_dirs": [str(d)]})
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert say(conv, "do I have any pdf named gencv") == "Yes, GenCV, the PDF file in dl. Want me to open it?"
     say(conv, "yes")
     assert str(tb.launched[-1]).endswith("GenCV.pdf")
@@ -239,20 +213,8 @@ def test_resume_is_never_a_markdown_prompt(settings, tb, tmp_path):
     assert [h.name for h in hits] == ["Yash Resume.pdf"]
 
 
-@pytest.mark.parametrize("sentence", ["Done.", "Okay, done!", "There you go.", "All set."])
-def test_bare_done_is_a_claim(sentence):
-    from jarvis.conversation import claims_action
-    assert claims_action(sentence)
-
-
-def test_why_inside_a_story_is_not_a_reasoning_question():
-    from jarvis.conversation import needs_reasoning
-    assert not needs_reasoning("you know what's funny, I opened the fridge and forgot why")
-    assert needs_reasoning("why is the sky blue") and needs_reasoning("okay but why")
-
-
 def test_lock_confirmation_sounds_human(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert say(conv, "lock my computer") == "Lock the screen now?"
 
 
@@ -274,20 +236,6 @@ def test_comma_correction_still_wins(settings, tb):
     assert route_all("open notepad, no, calculator", settings, tb.find_app) == [("open_app", {"name": "calculator"})]
 
 
-@pytest.mark.parametrize("sentence", ["Skipped ten seconds.", "Just opened the Google homepage.", "Now it's open.",
-                                      "Paused the video for you."])
-def test_past_tense_narration_is_a_claim(sentence):
-    from jarvis.conversation import claims_action
-    assert claims_action(sentence)
-
-
-@pytest.mark.parametrize("sentence", ["Yes, it's open till nine on Sundays.", "Opened in 1990, it's a great museum? No.",
-                                      "That's a tough one."])
-def test_normal_sentences_are_not_claims(sentence):
-    from jarvis.conversation import claims_action
-    assert not claims_action(sentence) or sentence.startswith("Opened")
-
-
 @pytest.mark.parametrize("text", ["skip ten seconds", "skip 10 seconds", "forward 10 seconds"])
 def test_skip_seconds_is_media_forward(settings, tb, text):
     assert route_all(text, settings, tb.find_app) == [("browser_media", {"action": "forward"})]
@@ -300,27 +248,27 @@ def test_skip_seconds_is_media_forward(settings, tb, text):
 ])
 def test_bare_verb_asks_then_completes(settings, tb, first, ask, second, expected):
     tb.edge.url = "about:blank"
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert say(conv, first) == ask
     say(conv, second)
     assert tb.edge_log[-1] == expected
 
 
 def test_bare_remind_me_then_details(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert "remind you about" in say(conv, "remind me")
     assert "in 10 minutes" in say(conv, "drink water in 10 minutes")
     assert tb.reminders.pending()[0]["text"] == "drink water"
 
 
 def test_bare_verb_never_mind(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     say(conv, "open")
     assert say(conv, "never mind") == "Okay, never mind."
 
 
 def test_reminder_tomorrow_keeps_the_day(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     say(conv, "remind me tomorrow to call mom")
     say(conv, "okay 11 pm")
     due = datetime.fromisoformat(tb.reminders.pending()[0]["due"])
@@ -330,7 +278,6 @@ def test_reminder_tomorrow_keeps_the_day(settings, tb):
 @pytest.mark.parametrize("text,offer", [
     ("delete all my files", ("open_app", {"name": "file explorer"})),
     ("format my c drive", ("open_app", {"name": "file explorer"})),
-    ("convert 100 dollars to rupees", ("web_search", {"query": "convert 100 dollars to rupees"})),
 ])
 def test_more_honest_cants(settings, tb, text, offer):
     steps = route_all(text, settings, tb.find_app)
@@ -338,10 +285,7 @@ def test_more_honest_cants(settings, tb, text, offer):
 
 
 def test_page_summary_quotes_are_stripped(settings, tb):
-    class QuoteLLM(FakeLLM):
-        async def complete(self, messages):
-            return '"Lofi beats is a calm study stream."'
-    conv = Conversation(settings, QuoteLLM(), tb)
+    conv = Conversation(settings, FakeBrain(['"Lofi beats is a calm study stream."']), tb)
     assert say(conv, "summarise this video") == "Lofi beats is a calm study stream."
 
 
@@ -367,7 +311,7 @@ def test_whatsapp_message_chain(settings, tb, text, who, msg):
 
 
 def test_whatsapp_message_asks_before_sending(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     out = say(conv, "message rahul on whatsapp that I'm coming")
     assert out.endswith("Should I send it on WhatsApp?") and ("press", "enter") not in tb.edge_log
     say(conv, "yes")
@@ -379,7 +323,7 @@ def test_chain_stops_when_a_step_fails(settings, tb):
     import jarvis.tools as tools_mod
     real_sleep, tools_mod.time.sleep = tools_mod.time.sleep, lambda s: None
     try:
-        conv = Conversation(settings, FakeLLM(), tb)
+        conv = Conversation(settings, FakeBrain(), tb)
         out = say(conv, "message rahul on whatsapp that I'm coming")
     finally:
         tools_mod.time.sleep = real_sleep
@@ -402,13 +346,13 @@ def test_write_hello_still_types(settings, tb):
 def test_command_plus_question(settings, tb):
     steps = route_all("open the calculator and then tell me a joke", settings, tb.find_app)
     assert steps == [("open_app", {"name": "calculator"}), ("chat", {"text": "tell me a joke"})]
-    conv = Conversation(settings, FakeLLM(["Why did the scarecrow win? He was outstanding in his field."]), tb)
+    conv = Conversation(settings, FakeBrain(["Why did the scarecrow win? He was outstanding in his field."]), tb)
     out = say(conv, "open the calculator and then tell me a joke")
     assert out.startswith("Opening Calculator.") and "scarecrow" in out and tb.launched == [["calc.exe"]]
 
 
 def test_math_plus_command(settings, tb):
-    conv = Conversation(settings, FakeLLM(), tb)
+    conv = Conversation(settings, FakeBrain(), tb)
     assert say(conv, "what's 5 plus 5 and also open notepad") == "That's 10. Opening Notepad."
 
 
@@ -421,13 +365,6 @@ def test_several_city_times():
 @pytest.mark.parametrize("text", ["shut down in 10 minutes", "restart after the update"])
 def test_any_shutdown_request_is_honest(settings, tb, text):
     assert route_all(text, settings, tb.find_app)[0][0] == "cant"
-
-
-@pytest.mark.parametrize("sentence", ["I'll shut down in 10 minutes, just the computer.", "Returned to the previous page in Edge.",
-                                      "I'll set a timer for you."])
-def test_more_lies_are_caught(sentence):
-    from jarvis.conversation import claims_action
-    assert claims_action(sentence)
 
 
 def test_go_back_to_previous_page(settings, tb):
@@ -478,16 +415,3 @@ def test_japanese_documents_folder_is_spoken_in_english(tmp_path):
     assert display_name(d) == "Documents"
 
 
-@pytest.mark.parametrize("sentence,lie", [
-    ("Let me check.", True), ("I'll find out for you.", True), ("Let me look it up.", True),
-    ("I'll check your calendar for you.", True), ("Let me check in with you tomorrow? Sure.", False),
-    ("Let me think about that.", False),
-])
-def test_promises_to_check_are_claims(sentence, lie):
-    from jarvis.conversation import claims_action
-    assert claims_action(sentence) == lie
-
-
-def test_identity_line_is_only_for_when_asked(settings):
-    from jarvis.conversation import system_prompt
-    assert "Only when asked what you are" in system_prompt(settings, "local")

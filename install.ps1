@@ -1,4 +1,4 @@
-# JARVIS Zero installer for Windows. Free and local: no accounts, no API keys, no paid services.
+# JARVIS Zero installer for Windows. Free: no paid services. The brain is your MausBot bot (setup.bat connects it).
 # Usage (PowerShell):  powershell -ExecutionPolicy Bypass -File .\install.ps1
 # Re-running is safe; finished steps are skipped.
 
@@ -19,8 +19,8 @@ Write-Host "  $ver"
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Fail "Node.js 18+ is required for the dashboard. Install the free LTS from https://nodejs.org" }
 Write-Host "  Node $(node --version)"
 $freeGB = [math]::Round((Get-PSDrive -Name ($Root.Substring(0,1))).Free / 1GB, 1)
-Write-Host "  Free disk: $freeGB GB (need about 4 GB)"
-if ($freeGB -lt 4) { Write-Host "  Warning: low disk space." -ForegroundColor Yellow }
+Write-Host "  Free disk: $freeGB GB (need about 2 GB)"
+if ($freeGB -lt 2) { Write-Host "  Warning: low disk space." -ForegroundColor Yellow }
 
 # ---- 2. Python environment ----
 Step "Creating Python environment (.venv)"
@@ -78,30 +78,19 @@ foreach ($f in $kfiles.Keys) {
 Step "Caching the Whisper speech model"
 & .venv\Scripts\python.exe -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8'); print('  base.en ready')"
 
-# ---- 5. Local language model (Ollama) ----
-Step "Checking Ollama (local LLM runtime)"
-if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
-  Write-Host "  Ollama is not installed. It is free and open source:" -ForegroundColor Yellow
-  Write-Host "    winget install Ollama.Ollama      (or download from https://ollama.com/download)"
-  Write-Host "  Then re-run this installer."
-} else {
-  $models = (& ollama list) | Out-String
-  if ($models -notmatch "llama3\.2:3b") { Write-Host "  Pulling llama3.2:3b (~2 GB)…"; & ollama pull llama3.2:3b }
-  Write-Host "  llama3.2:3b ready"
-}
-
-# ---- 6. Dashboard ----
+# ---- 5. Dashboard ----
 Step "Building the dashboard"
 Push-Location frontend
 & npm install --no-audit --no-fund --silent
 & npm run build --silent
 Pop-Location
 
-# ---- 7. Config ----
+# ---- 6. Config ----
 if (-not (Test-Path ".env")) { Copy-Item ".env.example" ".env"; (Get-Content ".env") -replace "change-me-to-a-long-random-string", "" | Set-Content ".env" -Encoding utf8 }
 
 Step "Running quick tests (no microphone needed)"
 & .venv\Scripts\python.exe -m pytest -q -m "not slow"
 
-Write-Host "`nDone. Start Spidey with start-jarvis.bat, then open http://127.0.0.1:8600" -ForegroundColor Green
+Write-Host "`nDone. Run setup.bat once to connect your MausBot bot (Spidey's brain)." -ForegroundColor Green
+Write-Host "Then start Spidey with start-jarvis.bat, and open http://127.0.0.1:8600" -ForegroundColor Green
 Write-Host "Optional: python scripts\calibrate_echo.py   (measures speaker echo so you can interrupt Spidey reliably)"

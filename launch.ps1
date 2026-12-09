@@ -7,12 +7,6 @@ function Test-Port($port) {
   [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
 }
 
-# Ollama (the local AI) must be running.
-if (-not (Test-Port 11434)) {
-  $ollama = (Get-Command ollama -ErrorAction SilentlyContinue).Source
-  if ($ollama) { Start-Process -FilePath $ollama -ArgumentList "serve" -WindowStyle Hidden }
-}
-
 if (-not (Test-Port 8600)) {
   New-Item -ItemType Directory -Force "$Root\data" | Out-Null
   Start-Process -FilePath "$Root\.venv\Scripts\python.exe" -ArgumentList "-m", "jarvis" `

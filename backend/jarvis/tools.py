@@ -31,7 +31,7 @@ except ImportError:                    # pragma: no cover (not Windows)
 
 @dataclass
 class ToolResult:
-    text: str                                  # what the model is told
+    text: str                                  # what JARVIS says
     needs_confirmation: bool = False
     confirm_prompt: str = ""                   # what JARVIS asks the user
     run_confirmed: Callable[[], ToolResult] | None = None
@@ -264,10 +264,6 @@ class Tool:
     parameters: dict
     handler: Callable[[dict], ToolResult]
 
-    def schema(self) -> dict:
-        return {"type": "function", "function": {
-            "name": self.name, "description": self.description, "parameters": self.parameters}}
-
 
 def _obj(props: dict, required: list[str] | None = None) -> dict:
     return {"type": "object", "properties": props, "required": required or []}
@@ -408,13 +404,8 @@ class ToolBox:
         self._minimized: tuple[int, float] | None = None            # what "minimise this" last put away, for "restore it"
         self.tools: dict[str, Tool] = {t.name: t for t in self._build()}
 
-    # Reading the screen and the new access tools are started only by the person's own words: the model is never offered them.
-    NO_LLM_TOOLS = {"screen_read", "set_screen_reading", "screen_history", "screen_find", "screen_pick", "window_control",
-                    "browser_tabs", "browser_find", "browser_page_info", "open_settings", "open_shell_folder"}
     CANDIDATES_TTL, FIND_TTL = 30.0, 120.0
 
-    def schemas(self) -> list[dict]:
-        return [t.schema() for t in self.tools.values() if t.name not in self.NO_LLM_TOOLS]
 
     def call(self, name: str, args: dict) -> ToolResult:
         tool = self.tools.get(name)

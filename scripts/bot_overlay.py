@@ -414,11 +414,10 @@ class Link(threading.Thread):
         self.state, self.online, self.ws_ok = "idle", False, False
         self.token = _token()
         self.events: queue.Queue = queue.Queue()      # transcripts and send errors, handled on the Tk thread
-        self.cloud: bool | None = None                # JARVIS's brain: cloud (True), local only (False), unknown
+        self.cloud: bool | None = None                # JARVIS's brain, MausBot: answering (True), not reachable (False), unknown
         self.edge_media: dict = {}                    # what JARVIS's Edge is playing: {"playing", "title"}
         self.spotify: str | None = None               # the Spotify app's window title (see spotify_title)
         self.io_mode = "voice"                        # JARVIS's mode: "chat" (text only) or "voice"
-        self.web = False                              # web lookups available (a search key is set)
         self.killed = False                           # the kill switch was pressed: JARVIS acts on nothing until "resume"
         self.kill_chord = ""                          # e.g. "ctrl+alt+backspace" (shown in the panel)
         self.looking_app, self.looking_until = "", 0.0   # JARVIS is reading this window (the "looking at …" pill, 3 s)
@@ -519,7 +518,6 @@ class Link(threading.Thread):
                         info = json.loads(r.read())
                     self.cloud, self.edge_media = bool(info.get("cloud")), info.get("media") or {}
                     self.io_mode = info.get("io_mode", self.io_mode)
-                    self.web = bool(info.get("web"))
                     self.killed = bool(info.get("killed", self.killed))
                     self.kill_chord = str(info.get("kill_hotkey") or self.kill_chord)
                     self.screen_reading = bool(info.get("screen_reading", self.screen_reading))
@@ -1918,8 +1916,8 @@ class Bot:
         if (items or self.hovered) and self.status.online and self.status.cloud is not None:
             cloud = self.status.cloud
             items.insert(0, ("brain", GLYPH["cloud" if cloud else "local"], "", HINT if cloud else ACCENT, lambda: self.show_bubble(
-                "Thinking in the cloud (Groq): quick replies." if cloud else
-                "The cloud is off or resting, so I'm thinking on this laptop. Replies are a bit slower.", hide_after=5)))
+                "My brain is your MausBot bot." if cloud else
+                "I can't reach MausBot right now, so I can only do my own commands.", hide_after=5)))
         return items
 
     def _say_due(self, r: dict):
@@ -2101,7 +2099,7 @@ class Bot:
             self.show_bubble(f"I couldn't read anything in {p.name}.", hide_after=5)
             return
         self.chat_active, self.chat_reply, self.chat_sent_at = True, [], time.monotonic()
-        note = " (its text goes to the cloud brain, Groq)" if self.status.cloud else ""
+        note = " (its text goes to my brain, MausBot)" if self.status.cloud else ""
         self.show_bubble(f"Reading {p.name}…{note}", typed=True)
         self.status.post("/api/summarize", {"name": p.name, "text": text})
 

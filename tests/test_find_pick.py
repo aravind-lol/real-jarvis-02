@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from gate_fakes import FakeCtrl, make_desktop
 from jarvis import desktop as desktop_mod
 from jarvis import highlight
@@ -490,13 +490,6 @@ def test_labels_are_plain_short_text(tb):
     assert "\x00" not in r.text and "‮" not in r.text and "x" * 61 not in r.text
 
 
-def test_a_screen_pick_tool_and_friends_are_never_offered_to_the_model(tb):
-    offered = {s["function"]["name"] for s in tb.schemas()}
-    for name in ("screen_find", "screen_pick", "window_control", "browser_tabs", "browser_find", "browser_page_info",
-                 "open_settings", "open_shell_folder"):
-        assert name not in offered and name in tb.tools
-
-
 def test_a_click_by_name_with_several_matches_says_so(tb):
     tb.d.items[1][0]["count"] = 3
     r = tb.call("browser_click", {"target": "save"})
@@ -530,7 +523,7 @@ def test_existing_click_phrases_still_go_to_the_browser(settings):
 
 
 def conv_for(tb, settings):
-    return Conversation(settings, FakeLLM(["Sure."]), tb)
+    return Conversation(settings, FakeBrain(["Sure."]), tb)
 
 
 def test_no_the_second_one_works_only_while_the_list_is_fresh(tb, settings):

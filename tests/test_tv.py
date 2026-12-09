@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from jarvis import tv as tvmod
 from jarvis.browser import BrowserError, EdgeController
 from jarvis.conversation import Conversation, route_all
@@ -181,7 +181,7 @@ class FakeTV:
 def _conv(settings, tv=None, channel="local"):
     tools = ToolBox(settings, Reminders(settings.path.parent / "r.json"))
     tools.tv = tv
-    conv = Conversation(settings, FakeLLM(), tools, channel)
+    conv = Conversation(settings, FakeBrain(), tools, channel)
     events = []
     conv.notify = events.append
     return conv, events

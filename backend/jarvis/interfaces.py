@@ -1,8 +1,8 @@
 """Swappable component contracts. Each engine part depends only on these."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import AsyncIterator, Protocol
+from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 
@@ -23,17 +23,6 @@ class Transcript:
 
 class STT(Protocol):
     def transcribe(self, pcm16k: np.ndarray, hint: str = "") -> Transcript: ...
-
-
-@dataclass
-class LLMChunk:
-    text: str = ""
-    tool_calls: list[dict] = field(default_factory=list)   # [{"name": str, "arguments": dict}]
-
-
-class LLM(Protocol):
-    async def stream(self, messages: list[dict], tools: list[dict] | None = None) -> AsyncIterator[LLMChunk]: ...
-    async def complete(self, messages: list[dict]) -> str: ...
 
 
 class TTS(Protocol):

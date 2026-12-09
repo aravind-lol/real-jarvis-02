@@ -1,4 +1,4 @@
-"""Local implementations: Silero VAD, faster-whisper STT, Ollama LLM, Kokoro/Piper TTS. All run on CPU, offline."""
+"""Local implementations: Silero VAD, faster-whisper STT, Kokoro/Piper TTS. All run on CPU, offline."""
 from __future__ import annotations
 
 import json
@@ -10,13 +10,11 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
-from typing import AsyncIterator
 
-import httpx
 import numpy as np
 
 from .config import MODELS_DIR
-from .interfaces import LLMChunk, Transcript
+from .interfaces import Transcript
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 log = logging.getLogger("jarvis.tts")
@@ -171,74 +169,6 @@ class LazyWhisperSTT:
         return self._stt.transcribe(pcm16k, hint)
 
 
-class OllamaLLM:
-    """Streams from the local Ollama server. Nothing leaves the machine."""
-
-    # Default: unload after 10 idle minutes. Never -1 ("forever"): a crash or a test run left 2.3 GB parked in RAM.
-    def __init__(self, url: str, model: str, keep_alive: str | int = "10m", num_ctx: int = 2048):
-        self.url = url.rstrip("/")
-        self.model = model
-        self.keep_alive = keep_alive
-        # num_ctx must be identical on every request: a different value makes Ollama reload the whole model (~5-7 s).
-        self.options = {"num_ctx": num_ctx, "temperature": 0.6, "num_predict": 220}
-        self.client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0))
-
-    async def warm(self, system_prompt: str = "") -> None:
-        """Load the model with the exact options chat uses, and pre-process the system prompt."""
-        msgs = [{"role": "system", "content": system_prompt}] if system_prompt else []
-        await self.client.post(f"{self.url}/api/chat", json={
-            "model": self.model, "messages": msgs + [{"role": "user", "content": "hi"}], "stream": False,
-            "keep_alive": self.keep_alive, "options": {**self.options, "num_predict": 1}})
-
-    async def unload(self) -> None:
-        """Free the model's RAM when JARVIS exits (it stays loaded while JARVIS runs)."""
-        try:
-            await self.client.post(f"{self.url}/api/generate", json={"model": self.model, "keep_alive": 0}, timeout=5)
-        except Exception:
-            pass
-
-    async def stream(self, messages: list[dict], tools: list[dict] | None = None) -> AsyncIterator[LLMChunk]:
-        body = {"model": self.model, "messages": messages, "stream": True,
-                "keep_alive": self.keep_alive, "options": self.options}
-        if tools:
-            body["tools"] = tools
-        async with self.client.stream("POST", f"{self.url}/api/chat", json=body) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line:
-                    continue
-                data = json.loads(line)
-                msg = data.get("message") or {}
-                calls = []
-                for tc in msg.get("tool_calls") or []:
-                    fn = tc.get("function") or {}
-                    args = fn.get("arguments") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except ValueError:
-                            args = {}
-                    calls.append({"name": fn.get("name", ""), "arguments": args})
-                if msg.get("content") or calls:
-                    yield LLMChunk(text=msg.get("content", ""), tool_calls=calls)
-                if data.get("done"):
-                    break
-
-    async def complete(self, messages: list[dict]) -> str:
-        body = {"model": self.model, "messages": messages, "stream": False, "keep_alive": self.keep_alive,
-                "options": {**self.options, "num_predict": 600}}
-        resp = await self.client.post(f"{self.url}/api/chat", json=body)
-        resp.raise_for_status()
-        return resp.json()["message"]["content"]
-
-    async def health(self) -> bool:
-        try:
-            r = await self.client.get(f"{self.url}/api/tags", timeout=3.0)
-            return any(m["name"] == self.model for m in r.json().get("models", []))
-        except Exception:
-            return False
-
-
 class PiperTTS:
     def __init__(self, voice: str = "en_GB-alan-medium", rate: float = 1.0):
         from piper import PiperVoice, SynthesisConfig
@@ -270,7 +200,7 @@ class PiperTTS:
 class KokoroTTS:
     """Kokoro-82M (int8 ONNX, Apache-2.0) via kokoro-onnx: the most natural local voice, but ~10x slower than Piper.
 
-    Opt-in: on an i5-1340P a short sentence takes ~0.7-1 s idle and ~2 s while the LLM is still streaming,
+    Opt-in: on an i5-1340P a short sentence takes ~0.7-1 s idle and ~2 s while the CPU is busy,
     so it adds 1-2 s before JARVIS starts speaking. Voice names look like "kokoro:am_michael"
     (prefix a = American, b = British; f/m = female/male).
     """

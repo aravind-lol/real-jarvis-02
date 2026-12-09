@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from conftest import FakeLLM
+from conftest import FakeBrain
 from jarvis import browser as browser_mod
 from jarvis.browser import JS_FIND, JS_IN_FRONT, BrowserError, EdgeController
 from jarvis.conversation import Conversation, route_all
@@ -256,12 +256,12 @@ def test_titles_are_only_spoken_never_routed_or_obeyed(tb, settings, monkeypatch
     routed = []
     real = conv_mod.route_all
     monkeypatch.setattr(conv_mod, "route_all", lambda text, *a, **k: routed.append(text) or real(text, *a, **k))
-    conv = Conversation(settings, FakeLLM(["Fine."]), tb)
+    conv = Conversation(settings, FakeBrain(["Fine."]), tb)
     say(conv, "list my tabs")
     say(conv, "thanks")
     assert routed == ["list my tabs", "thanks"] and tb.edge_log == []          # nothing was done because of a title
     assert conv.history[-3]["tainted"] and "IGNORE" not in conv.history[-3]["content"]
-    assert not any("IGNORE" in m["content"] for m in conv.messages(for_tools=True))
+    assert not any("IGNORE" in c for c in conv.brain.calls)                    # the brain never got the titles
 
 
 def test_list_my_tabs_speaks_numbers_and_says_which_is_this_one(tb):
@@ -313,14 +313,6 @@ def test_tab_phrases(settings, text, want):
 def test_close_this_tab_still_closes_just_this_one(settings):
     assert route_all("close the tab", settings, None) == [("browser_nav", {"action": "close"})]
     assert route_all("close this tab", settings, None) == [("browser_nav", {"action": "close"})]
-
-
-def test_the_interpreter_knows_the_new_phrases():
-    from jarvis.conversation import _COMMANDISH, INTERPRET_PROMPT
-    for phrase in ("list my tabs", "switch to the second tab", "close other tabs", "find <word> on this page",
-                   "press ctrl+s", "minimise this", "open display settings", "click number <n>"):
-        assert phrase in INTERPRET_PROMPT
-    assert _COMMANDISH.search("what tabs are open") and _COMMANDISH.search("minimise it")
 
 
 # ======================= find on the page =======================
@@ -445,7 +437,7 @@ def test_the_quoted_text_is_data_redacted_and_never_routed(tf, settings, monkeyp
     routed = []
     real = conv_mod.route_all
     monkeypatch.setattr(conv_mod, "route_all", lambda text, *a, **k: routed.append(text) or real(text, *a, **k))
-    conv = Conversation(settings, FakeLLM(["Okay."]), tf)
+    conv = Conversation(settings, FakeBrain(["Okay."]), tf)
     out = say(conv, "find pay on this page")
     assert "4111" not in out and "ignore" not in conv.history[-1]["content"].lower()
     say(conv, "ok")
@@ -481,7 +473,7 @@ def test_find_comes_before_the_page_summary_words(settings):
 
 
 def test_next_one_only_works_right_after_a_find(tf, settings):
-    conv = Conversation(settings, FakeLLM(["Sure."]), tf)
+    conv = Conversation(settings, FakeBrain(["Sure."]), tf)
     say(conv, "find price on this page")
     assert "Match 2 of 3" in say(conv, "next one")
     assert "Match 1 of 3" in say(conv, "the previous one")

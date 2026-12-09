@@ -1,16 +1,14 @@
 """27 Oct: spidey's picture board. "show me a picture of …" (Wikipedia's lead picture; only the words go out),
-"show my photo called …" (your own files), "draw …" (the model's SVG, turned into checked plain shapes), and
-"close the picture". Display only: nothing here can click, open or save anything by itself."""
+"show my photo called …" (your own files) and "close the picture". "draw …" goes to the brain (MausBot). Display only: nothing here can click, open or save anything by itself."""
 import asyncio
 import io
-import json
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from conftest import EnergyVAD, FakeLLM, FakeSTT, FakeTTS
+from conftest import EnergyVAD, FakeBrain, FakeSTT, FakeTTS
 from jarvis import board, server
 from jarvis.conversation import Conversation, route_all
 from jarvis.testing import ScriptedMic, SilentSpeaker
@@ -91,47 +89,8 @@ def test_colours():
     assert board.colour("rgb(255, 0, 10)") == "#ff000a" and board.colour("javascript:alert(1)") is None
 
 
-# ---------- SVG → shapes ----------
-SVG = """Sure! Here it is:
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 200 150">
-  <defs><linearGradient id="g"><stop offset="0" stop-color="#112233"/></linearGradient></defs>
-  <rect width="200" height="150" fill="#eef"/>
-  <g transform="translate(100,75) scale(2)">
-    <circle r="10" fill="url(#g)" stroke="black" stroke-width="1"/>
-  </g>
-  <path d="M10 10 L 30 10 q 10 10 20 0 a 5 5 0 0 1 10 0 Z" fill="none" stroke="#f00"/>
-  <polyline points="0,0 10,10 20,0" style="fill:none;stroke:blue;stroke-width:3"/>
-  <text x="100" y="140" text-anchor="middle" font-size="10">Fish &amp; chips & peas</text>
-  <image href="http://evil.example/x.png"/><script>alert(1)</script><a href="http://x"><rect width="1" height="1"/></a>
-</svg> enjoy"""
-
-
-def test_svg_to_drawing():
-    d = board.svg_to_drawing(SVG, "a fish")
-    kinds = [s["k"] for s in d["shapes"]]
-    assert d["bg"] == "#eeeeff" and d["title"] == "a fish"
-    assert kinds[:5] == ["rect", "oval", "poly", "poly", "text"]
-    circle = d["shapes"][1]
-    assert circle["fill"] == "#112233" and circle["p"] == [160.0, 110.0, 240.0, 190.0]   # fitted 200x150 → 400x300
-    path = d["shapes"][2]
-    assert path["closed"] and path["line"] == "#ff0000" and path["fill"] == ""
-    assert d["shapes"][4]["text"] == "Fish & chips & peas" and d["shapes"][4]["a"] == "middle"
-    assert not any("http" in json.dumps(s) for s in d["shapes"])
-
-
-def test_svg_salvages_a_cut_off_reply():
-    d = board.svg_to_drawing('<svg viewBox="0 0 400 300"><g><rect width="50" height="50" fill="red"/><circle cx="5" cy')
-    assert d and d["shapes"][0]["k"] == "rect"
-
-
-@pytest.mark.parametrize("bad", ["no svg here", "<svg><rect", '<!DOCTYPE x [<!ENTITY a "aaa">]><svg>&a;</svg>',
-                                 "<svg viewBox='0 0 10 10'></svg>"])
-def test_svg_bad_input(bad):
-    assert board.svg_to_drawing(bad) is None
-
-
 def test_render_png():
-    d = board.svg_to_drawing(SVG)
+    d = board.validate_drawing({"title": "a box", "shapes": [{"k": "rect", "p": [10, 10, 100, 80], "fill": "#ff0000"}]})
     im = Image.open(io.BytesIO(board.render_png(d, 1.0)))
     assert im.size == (board.W, board.H)
 
@@ -218,8 +177,8 @@ class FakePictures:
         return _png()
 
 
-def _conv(settings, llm=None, channel="local"):
-    conv = Conversation(settings, llm or FakeLLM(), ToolBox(settings, Reminders(settings.path.parent / "r.json")), channel)
+def _conv(settings, brain=None, channel="local"):
+    conv = Conversation(settings, brain or FakeBrain(), ToolBox(settings, Reminders(settings.path.parent / "r.json")), channel)
     events = []
     conv.notify = events.append
     return conv, events
@@ -245,60 +204,19 @@ def test_show_picture_not_found_and_offline(settings):
     assert events[-1]["kind"] == "failed"
 
 
-class DrawLLM(FakeLLM):
-    key = "k"                                            # a cloud key is set
-
-    def __init__(self, svg):
-        super().__init__()
-        self.svg, self.asked = svg, []
-
-    async def cloud_only(self, messages, max_tokens=80, temperature=0.0, timeout=6.0):
-        self.asked.append((messages, max_tokens, temperature))
-        return self.svg
-
-
-def test_draw(settings):
-    llm = DrawLLM(SVG)
-    conv, events = _conv(settings, llm)
-    assert _reply(conv, "draw a fish") == ["Here's my drawing of a fish."]
-    msgs, max_tokens, temp = llm.asked[0]
-    assert "SVG" in msgs[0]["content"] and msgs[1]["content"] == "Draw: a fish" and max_tokens <= 2000
-    assert [e["kind"] for e in events] == ["busy", "drawing"]
-    assert board.validate_drawing(events[-1]["drawing"]) == events[-1]["drawing"]
-    assert _reply(conv, "draw it again") == ["Here's my drawing of a fish."]
-    assert llm.asked[-1][2] > temp                       # "again" asks for a different one
-
-
-def test_draw_failure_is_honest(settings):
-    conv, events = _conv(settings, DrawLLM("I can't draw, sorry."))
-    said = " ".join(_reply(conv, "draw a dragon"))
-    assert said.startswith("Sorry, I couldn't draw a dragon") and events[-1]["kind"] == "failed"
-
-
-def test_draw_when_the_cloud_is_busy_waits_instead_of_the_slow_local_model(settings):
-    llm = DrawLLM(None)
-
-    async def no_local(messages):
-        pytest.fail("fell back to the model on this laptop")
-    llm.complete = no_local
-    conv, events = _conv(settings, llm)
-    assert "Try again in about a minute" in " ".join(_reply(conv, "draw a dragon"))
-
-
-def test_draw_without_any_cloud_uses_the_local_model(settings):
-    class LocalOnly(FakeLLM):
-        async def complete(self, messages):
-            return SVG
-    conv, events = _conv(settings, LocalOnly())
-    assert _reply(conv, "draw a fish") == ["Here's my drawing of a fish."]
+def test_drawing_is_asked_of_the_brain(settings):
+    brain = FakeBrain(["Here's a cat, in words: whiskers and a tail."])
+    conv, events = _conv(settings, brain)
+    assert _reply(conv, "draw a cat") == ["Here's a cat, in words: whiskers and a tail."]
+    assert brain.calls == ["draw a cat"] and not [e for e in events if e.get("type") == "board"]
 
 
 def test_board_only_on_the_laptop_and_can_be_switched_off(settings):
-    conv, events = _conv(settings, DrawLLM(SVG), channel="phone")
-    assert "only show pictures on the laptop" in " ".join(_reply(conv, "draw a cat"))
+    conv, events = _conv(settings, channel="phone")
+    assert "only show pictures on the laptop" in " ".join(_reply(conv, "show me a picture of a cat"))
     settings.update({"picture_board": False})
-    conv, events = _conv(settings, DrawLLM(SVG))
-    assert "switched off" in " ".join(_reply(conv, "draw a cat"))
+    conv, events = _conv(settings)
+    assert "switched off" in " ".join(_reply(conv, "show me a picture of a cat"))
     assert events == []
 
 
@@ -328,7 +246,7 @@ def test_show_my_picture(settings, tmp_path):
 def client(settings):
     ScriptedMic.script = []
     server.S.no_hotkey = True
-    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, llm=FakeLLM(), stt=FakeSTT(),
+    server.build(settings, mic_factory=ScriptedMic, speaker_factory=SilentSpeaker, brain=FakeBrain(), stt=FakeSTT(),
                  tts=FakeTTS(), vad_factory=EnergyVAD)
     with TestClient(server.app) as c:
         yield c

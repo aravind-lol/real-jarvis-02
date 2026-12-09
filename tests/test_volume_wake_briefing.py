@@ -6,9 +6,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
-from conftest import FakeLLM, FakeSTT, tone
+from conftest import FakeBrain, FakeSTT, tone
 from jarvis.conversation import Conversation, route_all
-from jarvis.memory import Memory
 from jarvis.testing import ScriptedMic
 from jarvis.tools import Reminders, ToolBox
 
@@ -92,31 +91,11 @@ def test_briefing_phrases(settings, text):
     assert route_all(text, settings) == [("briefing", {})]
 
 
-def test_briefing_uses_only_real_facts(settings, tb, tmp_path):
-    tb.reminders.add("submit the DBMS assignment", datetime.now() + timedelta(minutes=30))
-    mem = Memory(tmp_path / "m.json")
-    mem.add("Their exam is on Friday", "you")
-    llm = FakeLLM()
-
-    async def complete(messages):
-        llm.prompt = messages[0]["content"]
-        return "Morning! You've got the DBMS assignment due soon, and your exam's on Friday, so maybe revise tonight."
-    llm.complete = complete
-    conv = Conversation(settings, llm, tb, memory=mem)
-    out = say(conv, "good morning")
-    assert "DBMS assignment" in out and "submit the DBMS assignment" in llm.prompt and "exam is on Friday" in llm.prompt
-    assert "Never invent" in llm.prompt and conv.reply_kind == "chat"
-
-
-def test_briefing_falls_back_if_the_model_drops_a_reminder(settings, tb):
+def test_briefing_is_the_plain_facts_and_never_asks_the_brain(settings, tb):
     tb.reminders.add("call mom", datetime.now() + timedelta(minutes=20))
-    llm = FakeLLM()
-
-    async def complete(messages):
-        return "Morning! Nothing much on today, enjoy it."             # forgot the reminder
-    llm.complete = complete
-    out = say(Conversation(settings, llm, tb), "good morning")
-    assert "call mom" in out and "1 reminder" in out
+    brain = FakeBrain()
+    out = say(Conversation(settings, brain, tb), "good morning")
+    assert "call mom" in out and "1 reminder" in out and brain.calls == []
 
 
 # ---------- wake word ----------

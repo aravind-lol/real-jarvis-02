@@ -5,14 +5,13 @@ import pytest
 from gate_fakes import FakeCtrl, make_desktop
 from jarvis import desktop as desktop_mod
 from jarvis.browser import BrowserError, EdgeController
-from jarvis.conversation import Conversation, grounded, route_all
+from jarvis.conversation import route_all
 from jarvis.desktop import (ALLOWED_COMBOS, CONFIRM_COMBOS, Desktop, DesktopError, PRESSABLE_COMBOS, key_vk,
                             normalize_combo)
 from jarvis.gate import Action, Gate
 from jarvis.tools import Reminders, ToolBox
 
-from conftest import FakeLLM
-from test_conv_iterations import FakeEdge, say
+from test_conv_iterations import FakeEdge
 from test_desktop_control import FakeDesktop
 
 WINDOWS = {1: ("notepad.exe", "Untitled - Notepad"), 2: ("cmd.exe", "Command Prompt"),
@@ -452,23 +451,4 @@ def test_the_kill_switch_stops_edge_shortcuts(edge):
     assert not edge.calls
 
 
-# ======================= interpreted commands must be rooted in what the person said =======================
-def test_grounding_rejects_a_combo_nobody_asked_for():
-    assert grounded([("browser_key", {"key": "ctrl+w"})], "press control w")
-    assert grounded([("browser_key", {"key": "ctrl+s"})], "save my work")
-    assert not grounded([("browser_key", {"key": "ctrl+w"})], "make the thing go away please")
-    assert grounded([("browser_key", {"key": "enter"})], "do the thing")              # plain keys were always fine
-    assert not grounded([("window_control", {"verb": "close"})], "tidy up my laptop")
-    assert grounded([("window_control", {"verb": "minimize"})], "minimise the window")
-    assert not grounded([("browser_tabs", {"action": "close_others"})], "clean up")
-    assert not grounded([("screen_pick", {"n": 2})], "yes please")
 
-
-def test_an_interpreted_combo_is_dropped_when_the_words_did_not_ask_for_it(settings, tb):
-    class Cloud(FakeLLM):
-        async def cloud_only(self, messages, max_tokens=120):
-            return "press ctrl+w"
-    conv = Conversation(settings, Cloud(["Sure, happy to chat."]), tb)
-    tb.d.use(1)
-    say(conv, "make the thing vanish and stop all this")
-    assert not [e for e in tb.d.log if e[0] == "combo"]

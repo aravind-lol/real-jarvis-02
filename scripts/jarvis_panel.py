@@ -297,9 +297,8 @@ class Panel:
                 self.mic.pack(side="left", before=self.entry)
             else:
                 self.mic.pack_forget()
-        brain = "" if link.cloud is None else ("cloud brain" if link.cloud else "local brain")
-        web = "web on" if getattr(link, "web", False) else "web: no key"
-        self.info_lbl.configure(text=" · ".join(x for x in (brain, web) if x))
+        brain = "" if link.cloud is None else ("MausBot brain" if link.cloud else "MausBot offline")
+        self.info_lbl.configure(text=brain)
         self.rem_lbl.configure(text=self._next_reminder())
         reading = getattr(link, "screen_reading", True)
         self.screen_lbl.configure(text="Screen reading: on" if reading else "Screen reading: off", fg=HINT if reading else ACCENT)

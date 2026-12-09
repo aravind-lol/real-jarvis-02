@@ -1,7 +1,7 @@
 ﻿"""Regressions from the 22 Oct log: Spotify, 'search X and play', 'most likes', 'can't you click', Post Malone."""
 import pytest
 
-from jarvis.conversation import claims_action, route_all, CLICK_TYPE
+from jarvis.conversation import route_all, CLICK_TYPE
 from jarvis.tools import Reminders, ToolBox
 
 from test_conv_iterations import FakeEdge
@@ -124,16 +124,6 @@ def test_capability_questions_are_not_typed(settings, text):
     assert route_all(text, settings) == [("say", {"text": CLICK_TYPE})]
 
 
-@pytest.mark.parametrize("s, claim", [
-    ("You mean the volume? I've got it up now.", True),
-    ("Found a random song on Spotify. It's \"Best Day of My Life\" by American Authors.", True),
-    ("I found you a great lofi track.", True),
-    ("I found that really funny.", False),
-    ("Found it hard to sleep last night?", False),
-])
-def test_found_a_song_is_a_claim(s, claim):
-    assert claims_action(s) is claim
-
 
 @pytest.mark.parametrize("text", ["scroll", "scroll more", "scroll through the videos", "scrolling down", "go down a bit",
                                   "scroll down a little"])
@@ -147,10 +137,10 @@ def test_keep_scrolling_keeps_going(settings, text):
 
 
 def test_do_that_again_repeats_the_last_scroll(settings, tb):
-    from conftest import FakeLLM
+    from conftest import FakeBrain
     from jarvis.conversation import Conversation
     from test_conv_iterations import say
-    conv = Conversation(settings, FakeLLM(["Scrolling down again."]), tb)
+    conv = Conversation(settings, FakeBrain(["Scrolling down again."]), tb)
     say(conv, "scroll down")
     say(conv, "do that")
     say(conv, "a bit more")
@@ -158,16 +148,11 @@ def test_do_that_again_repeats_the_last_scroll(settings, tb):
 
 
 def test_again_without_a_recent_action_is_just_chat(settings, tb):
-    from conftest import FakeLLM
+    from conftest import FakeBrain
     from jarvis.conversation import Conversation
     from test_conv_iterations import say
-    conv = Conversation(settings, FakeLLM(["Sure, what should we do again?"]), tb)
+    conv = Conversation(settings, FakeBrain(["Sure, what should we do again?"]), tb)
     say(conv, "again")
     assert not [e for e in tb.edge_log if e[0] == "scroll"]
 
 
-@pytest.mark.parametrize("s, claim", [("Scrolling down the page.", True), ("Scrolling down again.", True),
-                                      ("Pausing the video now.", True), ("Skipping breakfast isn't great.", False),
-                                      ("Switching careers is hard.", False), ("Muting it for you.", True)])
-def test_scroll_and_pause_claims_are_caught(s, claim):
-    assert claims_action(s) is claim
