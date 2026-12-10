@@ -42,7 +42,7 @@ SAY_BRAIN = {
     "working": "MausBot is still working on that. I'll tell you when it's done.",
     "needs_approval": "MausBot needs your OK in its window before it goes on.",
     "not_set_up": "My brain isn't connected yet. Run setup.bat and give it your MausBot Bot API address and key.",
-    "offline": "I can't reach MausBot right now. Is it running?",
+    "offline": "I can't reach MausBot, and it didn't start. The reason is in the MausBot launch log.",
     "refused": "MausBot turned down my key. Run setup.bat and check the Bot API key.",
     "error": "MausBot didn't give me an answer just now. Try again?",
     "no_brain": "Sorry, I can only take messages from my owner on this line.",

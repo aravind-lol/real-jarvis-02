@@ -20,6 +20,7 @@ export default function App() {
   const [confirmPrompt, setConfirmPrompt] = useState<string | null>(null);
   const [choices, setChoices] = useState<string[] | null>(null);
   const [brainReady, setBrainReady] = useState(false);
+  const [brainApp, setBrainApp] = useState("");
   const [error, setError] = useState("");
   type Tab = "voice" | "calls" | "history" | "settings";
   const [tab, setTabState] = useState<Tab>(() => (["voice", "calls", "history", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "voice") as Tab);
@@ -35,6 +36,7 @@ export default function App() {
       setMedian(s.engine.latency || {});
       setTel(s.telephony);
       setBrainReady(Boolean(s.brain?.configured));
+      setBrainApp(s.brain?.app?.state || "");
       setSettings(await api("/settings"));
     } catch (e) {
       setError(String(e));
@@ -86,7 +88,8 @@ export default function App() {
         <div className="brand"><span className={`dot ${online ? "ok" : "bad"}`} /> Spidey</div>
         <div className="badges">
           <span className="badge">LOCAL AUDIO</span>
-          <span className={`badge ${brainReady ? "ok" : "warn"}`}>{brainReady ? "MausBot brain" : "MausBot not set up"}</span>
+          <span className={`badge ${brainReady && ["", "ready"].includes(brainApp) ? "ok" : "warn"}`}>{!brainReady ? "MausBot not set up" : brainApp === "starting" ? "MausBot starting…" :
+            ["failed", "not_installed", "off", "remote"].includes(brainApp) ? "MausBot offline" : "MausBot brain"}</span>
           <span className={`badge ${listening ? "live" : ""}`}>{listening ? "● Mic on" : "Mic off"}</span>
           {tel?.emergency_locked && <span className="badge bad">Calls locked</span>}
         </div>

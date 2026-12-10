@@ -9,6 +9,7 @@ Bot API settings show the address and a key, once). Both go in .env as MAUSBOT_A
 setup.bat asks for them. The key is never logged or shown."""
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ class MausBot:
         self.url = (os.environ.get("MAUSBOT_API_URL", "") if url is None else url).strip()
         self.key = (os.environ.get("MAUSBOT_API_KEY", "") if key is None else key).strip()
         self._client = client
+        self.wake = None          # set by the server: () -> state; brings the MausBot app up (mausbot_app.py), blocking
         self.last_state = "not_set_up" if not self.configured else "unknown"
 
     @property
@@ -68,6 +70,14 @@ class MausBot:
         try:
             r = await self.client().request(method, self.url, headers={"Authorization": f"Bearer {self.key}"}, **kw)
         except httpx.HTTPError:
+            r = None
+        if r is None and self.wake is not None:       # MausBot isn't up: start it (or wait for it), then try once more
+            if await asyncio.to_thread(self.wake, "request") == "ready":
+                try:
+                    r = await self.client().request(method, self.url, headers={"Authorization": f"Bearer {self.key}"}, **kw)
+                except httpx.HTTPError:
+                    r = None
+        if r is None:
             self.last_state = "offline"
             return Reply(state="offline")
         try:

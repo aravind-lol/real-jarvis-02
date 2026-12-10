@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1   # once (about 2 GB of d
 python scripts\calibrate_echo.py                          # optional, makes interrupting Spidey reliable
 ```
 
-Needs Python 3.10–3.12, Node.js 18+, and MausBot running, with the Bot API turned on for the bot you want as Spidey's brain (in MausBot: the bot's Bot API settings show its address and key). setup.bat stores both in `.env` as `MAUSBOT_API_URL` and `MAUSBOT_API_KEY`.
+Needs Python 3.10–3.12, Node.js 18+, and MausBot installed, with the Bot API turned on for the bot you want as Spidey's brain (in MausBot: the bot's Bot API settings show its address and key). setup.bat stores both in `.env` as `MAUSBOT_API_URL` and `MAUSBOT_API_KEY`. When Spidey starts it starts MausBot too, hidden in its tray (MausBot's own `--omb-hidden` start), unless it is already running; closing Spidey leaves MausBot running. Each step is logged in `data/mausbot-launch.log`. `MAUSBOT_AUTOSTART=0` turns this off; `MAUSBOT_APP_PATH` points at MausBot if it is installed elsewhere.
 
 ## Using it
 

@@ -414,6 +414,7 @@ class Link(threading.Thread):
         self.state, self.online, self.ws_ok = "idle", False, False
         self.token = _token()
         self.events: queue.Queue = queue.Queue()      # transcripts and send errors, handled on the Tk thread
+        self.cloud_reason = ""                        # why not: "starting" while MausBot comes up in the background
         self.cloud: bool | None = None                # JARVIS's brain, MausBot: answering (True), not reachable (False), unknown
         self.edge_media: dict = {}                    # what JARVIS's Edge is playing: {"playing", "title"}
         self.spotify: str | None = None               # the Spotify app's window title (see spotify_title)
@@ -517,6 +518,7 @@ class Link(threading.Thread):
                     with urllib.request.urlopen(req, timeout=3) as r:
                         info = json.loads(r.read())
                     self.cloud, self.edge_media = bool(info.get("cloud")), info.get("media") or {}
+                    self.cloud_reason = str(info.get("cloud_reason") or "")
                     self.io_mode = info.get("io_mode", self.io_mode)
                     self.killed = bool(info.get("killed", self.killed))
                     self.kill_chord = str(info.get("kill_hotkey") or self.kill_chord)
@@ -1917,6 +1919,7 @@ class Bot:
             cloud = self.status.cloud
             items.insert(0, ("brain", GLYPH["cloud" if cloud else "local"], "", HINT if cloud else ACCENT, lambda: self.show_bubble(
                 "My brain is your MausBot bot." if cloud else
+                "MausBot is starting up in the background. One moment." if self.status.cloud_reason == "starting" else
                 "I can't reach MausBot right now, so I can only do my own commands.", hide_after=5)))
         return items
 

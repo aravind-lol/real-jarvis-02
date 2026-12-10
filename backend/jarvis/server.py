@@ -34,6 +34,7 @@ from .conversation import speakable
 from .engine import Engine
 from .livecall import LiveCall, gemini_key, live_token
 from .mausbot import MausBot
+from .mausbot_app import MausBotApp
 from .telephony.manager import TelephonyManager
 from .tools import Reminders, ToolBox, ToolResult
 
@@ -126,7 +127,12 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
     S.tel = TelephonyManager(settings, S.brain, stt, tts, vad_factory, S.engine.emit, tools=tools)
     S.live = None
     S.engine.live_call = _live_switch
+    S.mausbot_app = None
     if mic_factory is None:                         # the real thing keeps one long-lived MausBot thread across restarts
+        S.mausbot_app = MausBotApp(url=getattr(S.brain, "url", None), log_file=DATA_DIR / "mausbot-launch.log",
+                                   on_change=_mausbot_changed)
+        if isinstance(S.brain, MausBot):
+            S.brain.wake = S.mausbot_app.ensure      # MausBot closed mid-session: the next request starts it again
         S.engine.thread_save = _save_thread
         S.engine.conversation.on_thread = _save_thread
         S.engine.conversation.thread = _load_thread()
@@ -202,6 +208,8 @@ async def lifespan(app: FastAPI):
                        "fallback": S.kill_switch.fallback_used})
     if getattr(S, "real_audio", False):
         threading.Thread(target=_warm_voice, daemon=True, name="voice-warm").start()
+    if getattr(S, "mausbot_app", None) is not None:
+        S.mausbot_app.start_background("Spidey started")    # the brain comes up in the background with Spidey
     yield
     _live_end()
     if getattr(S, "hotkey", None):
@@ -290,7 +298,7 @@ async def status():
             "listen_hotkey": getattr(getattr(S, "hotkey", None), "active", None),
             "kill_hotkey": getattr(getattr(S, "kill_switch", None), "active", None),
             "killed": S.gate.killed.is_set(), "looking": _looking(),
-            "brain": S.brain.status(),
+            "brain": {**S.brain.status(), "app": S.mausbot_app.status() if getattr(S, "mausbot_app", None) else None},
             "voice": {"cloud": isinstance(S.engine.tts, CloudTTS), "last": getattr(S.engine.tts, "last_source", "local"),
                       "cloud_voice": getattr(S.engine.tts, "voice", None)},
             "smart_turn": S.engine.turn_model is not None,
@@ -302,7 +310,9 @@ async def status():
 async def overlay():
     """What the floating bot shows in its status pill: whether the brain (MausBot) answers, and what JARVIS's Edge is
     playing."""
-    brain = S.brain.configured and S.brain.last_state not in ("offline", "refused", "not_set_up")
+    app_state = S.mausbot_app.state if getattr(S, "mausbot_app", None) else None
+    brain = (S.brain.configured and S.brain.last_state not in ("offline", "refused", "not_set_up")
+             and app_state not in ("starting", "failed", "not_installed", "off", "remote"))
     edge = getattr(S.engine.tools, "edge", None) if S.engine.tools else None
     playing = await asyncio.to_thread(edge.is_playing) if edge is not None else False
     tv = getattr(S.engine.tools, "tv", None) if S.engine.tools else None
@@ -315,7 +325,7 @@ async def overlay():
             "tv": {"on": tv_on, "title": tv.showing.get("title", "") if tv_on else ""},
             "memes": S.settings.get("memes") is not False, "companion": S.settings.get("companion") is not False,
             "pomodoro": S.engine.tools.pomodoro.status() if S.engine.tools else None,
-            "cloud_reason": "" if brain else S.brain.last_state, "media": {"playing": playing,
+            "cloud_reason": "" if brain else (app_state if app_state not in (None, "ready") else S.brain.last_state), "media": {"playing": playing,
                                                                   "title": getattr(edge, "playing_title", "") if playing else ""}}
 
 
@@ -824,6 +834,8 @@ async def local_test():
     t = time.perf_counter()
     reply = await S.brain.ask("Reply with exactly: ready")
     out["brain_s"] = round(time.perf_counter() - t, 3)
+    if getattr(S, "mausbot_app", None) is not None:
+        out["mausbot_app"] = S.mausbot_app.status()
     if reply.state == "done":
         out["brain_reply"] = reply.text[:60]
     else:
@@ -946,6 +958,17 @@ CALL_PROFILE = "brave-call"
 
 
 THREAD_FILE = DATA_DIR / "mausbot-thread.json"
+
+
+def _mausbot_changed(state: str, detail: str) -> None:
+    """The MausBot app came up, or couldn't: shown in the panel and the floating bot. Runs on the launcher's thread."""
+    if state == "ready" and S.brain.last_state == "offline":
+        S.brain.last_state = "unknown"              # it answers again; the next request will say how it went
+    ev = ({"type": "error", "message": f"MausBot: {detail}"} if state in ("failed", "not_installed", "remote", "off")
+          else {"type": "brain", "state": state, "detail": detail})
+    loop = getattr(S, "loop", None)
+    if loop is not None and not loop.is_closed():
+        loop.call_soon_threadsafe(S.engine.emit, ev)
 THREAD_KEEP_S = 30 * 60      # a MausBot thread idle longer than this takes 30 s or more to wake: a new one wakes in 10-17 s
 
 
