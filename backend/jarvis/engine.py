@@ -118,6 +118,7 @@ class Engine:
         self.speaker: Speaker | None = None
         self.mic: Microphone | None = None
         self.live_call = None          # set by the server: async (on: bool) -> what to say (livecall.py)
+        self.thread_save = None        # set by the server: remembers the MausBot thread across restarts
         self.say_hook = None           # set by the server during a live call: takes unprompted lines instead of the speaker
         self.conversation = Conversation(settings, brain, tools, "local")
         self.conversation.notify = self.emit
@@ -729,6 +730,9 @@ class Engine:
     def new_conversation(self) -> None:
         self.interrupt()
         self.conversation = Conversation(self.settings, self.brain, self.tools, "local")   # a fresh MausBot thread too
+        self.conversation.on_thread = self.thread_save
+        if self.thread_save:
+            self.thread_save(None)
         self.conversation.notify = self.emit
         self.conversation.say_later = self.say_now
         self.conversation.live_call = self._live_call

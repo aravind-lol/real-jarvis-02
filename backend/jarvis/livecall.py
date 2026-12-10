@@ -38,6 +38,8 @@ LIVE_COPY = {
     "notHeard": "The request was not heard clearly. Ask the user to say it again.",
     "working": "You are working on the request now. Nothing is done until the result comes back; do not guess it.",
     "goodbye": "The user asked to end the call. Say a short goodbye in one sentence and nothing else; the call ends right after.",
+    "sayResult": "You already have the result of the user's last request. Do not delegate it again: say it to the user now, "
+                 "briefly, in your own words. The result: ",
 }
 # Words that may open or close a hang-up request ("okay, bye, hang up now").
 HANG_UP_LEAD = re.compile(r"^(?:(?:um+|uh+|er+|so|well|ok|okay|alright|all right|great|thanks|thank you|bye|goodbye|"
@@ -99,6 +101,7 @@ def live_rules(name: str = "Spidey") -> str:
         f"A user message that starts with {UPDATE_PREFIX} is not the user speaking: it is a later result or a status note from "
         "your work. Speak it to the user naturally, in the first person, without reading the prefix.",
         "Do not end the call yourself. When the user asks to hang up, delegate it.",
+        f"When a message starting with {UPDATE_PREFIX} arrives, never delegate it: it is already the answer. Just say it to the user.",
     ])
 
 
@@ -129,8 +132,10 @@ def field_mask(setup: dict) -> str:
                     for k, v in setup.items() for i in (v if isinstance(v, dict) and v else [None]))
 
 
-async def live_token(key: str, client: httpx.AsyncClient | None = None) -> dict:
-    """A single-use token for the call window, so the Gemini key itself never reaches a page."""
+async def live_token(key: str, client: httpx.AsyncClient | None = None, attempts: int = 3, stagger: float = 1.5) -> dict:
+    """A single-use token for the call window, so the Gemini key itself never reaches a page. This network's connections
+    to Google sometimes stall for many seconds, so a backup request starts every `stagger` seconds until one answers, and
+    the first answer wins (the spare tokens are never used)."""
     setup = live_setup()
     now = datetime.datetime.now(datetime.timezone.utc)
 
@@ -138,16 +143,36 @@ async def live_token(key: str, client: httpx.AsyncClient | None = None) -> dict:
         return (now + datetime.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
     body = {"uses": 1, "expireTime": stamp(3600), "newSessionExpireTime": stamp(60),
             "bidiGenerateContentSetup": setup, "fieldMask": field_mask(setup)}
-    own = client is None
-    client = client or httpx.AsyncClient(timeout=20)
+
+    async def attempt(n: int) -> str:
+        await asyncio.sleep(n * stagger)
+        c = client or httpx.AsyncClient(timeout=httpx.Timeout(10, connect=4))
+        try:
+            r = await c.post("https://generativelanguage.googleapis.com/v1beta/auth_tokens", json=body,
+                             headers={"x-goog-api-key": key})
+        finally:
+            if client is None:
+                await c.aclose()
+        r.raise_for_status()                          # a 4xx (bad key) ends everything; 429 and 5xx let a backup try
+        return r.json()["name"]
+    tasks = [asyncio.ensure_future(attempt(n)) for n in range(attempts)]
+    pending, last = set(tasks), None
     try:
-        r = await client.post("https://generativelanguage.googleapis.com/v1beta/auth_tokens", json=body,
-                              headers={"x-goog-api-key": key})
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                try:
+                    return {"token": task.result(), "model": setup["model"], "ws_url": WS_URL}
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code < 500 and exc.response.status_code != 429:
+                        raise                      # a bad key or request: another try won't help
+                    last = exc
+                except httpx.HTTPError as exc:
+                    last = exc
+        raise last or httpx.ConnectError("no answer from Google")
     finally:
-        if own:
-            await client.aclose()
-    r.raise_for_status()
-    return {"token": r.json()["name"], "model": setup["model"], "ws_url": WS_URL}
+        for task in tasks:
+            task.cancel()
 
 
 def spoken_chunks(reply: str) -> list[str]:
@@ -194,7 +219,19 @@ class LiveCall:
         self.work_lock = asyncio.Lock()
         self.work_started = self.last_status = self.last_activity = time.monotonic()
         self.tasks: set = set()
+        self.token_task: asyncio.Task | None = None   # the first token, minted at call start (server.py)
+        self.last_answer: list[str] = []              # what the voice was last given to say, and when
+        self.last_answer_at = 0.0
+        self.t0 = time.monotonic()
+        self.marks: list[tuple[float, str]] = []     # (seconds since the call began, what happened): timings only, no words
+        self.mark("call started")
         self._spawn(self._watch())
+
+    def mark(self, what: str) -> None:
+        self.marks.append((round(time.monotonic() - self.t0, 2), what))
+
+    def timeline(self) -> str:
+        return "\n".join(f"  +{t:6.2f}s  {what}" for t, what in self.marks)
 
     def _spawn(self, coro) -> None:
         task = asyncio.get_running_loop().create_task(coro)
@@ -215,6 +252,7 @@ class LiveCall:
         if self.closed:
             return
         self.closed = True
+        self.mark("call ended")
         self.queue.append({"type": "close"})
         self.wake.set()
 
@@ -241,6 +279,16 @@ class LiveCall:
 
             def ms(key, default=0.0):
                 return float(e[key]) if isinstance(e.get(key), (int, float)) else default
+            if kind == "spoke":
+                self.mark(f"voice finished a turn: spoke {ms('words')} words over {(ms('endMs') - ms('startMs')) / 1000:.1f} s "
+                          f"(its clock {ms('startMs') / 1000:.1f}-{ms('endMs') / 1000:.1f} s)"
+                          + (f' said: "{str(e.get("say"))[:240]}"' if e.get("say") else ""))
+            elif kind == "heard":
+                self.mark(f"words heard ({len(str(e.get('text', '')).split())} words, its clock {ms('startMs') / 1000:.1f} s)")
+            elif kind == "note":
+                self.mark(f"voice page: {re.sub(r'[^A-Za-z: ]', '', str(e.get('what', '')))[:44]}   [its clock {ms('t') / 1000:.1f} s]")
+            elif kind in ("connected", "delegate"):
+                self.mark({"connected": "voice line connected", "delegate": "voice handed over a request"}[kind])
             if kind == "heard" and str(e.get("text", "")).strip():
                 self.heard = (self.heard + [(str(e["text"]).strip()[:2000], ms("startMs"), ms("endMs"))])[-500:]
             elif kind == "spoke":
@@ -274,9 +322,14 @@ class LiveCall:
             self.append("instructions", LIVE_COPY["goodbye"], did)
             await asyncio.sleep(GOODBYE_S)
             self.on_end()
+        elif not said and self.last_answer and time.monotonic() - self.last_answer_at < 30:
+            # the voice delegated again with nothing new said: it took the answer for a question. Hand it the answer again.
+            self.mark("voice delegated again with no new words: result given to it again")
+            self.append("instructions", LIVE_COPY["sayResult"] + " ".join(self.last_answer), did)
         elif not said:
             self.append("instructions", LIVE_COPY["notHeard"], did)
         else:
+            self.mark(f"request taken ({len(said.split())} words), working note sent")
             self.append("thinking", LIVE_COPY["working"], did)
             self._spawn(self._work(said, did))
 
@@ -292,9 +345,12 @@ class LiveCall:
         finally:
             self.jobs -= 1
         self.last_activity = time.monotonic()
+        self.mark("answer ready, handed to the voice")
         if self.goodbye or self.closed:
             return
-        for chunk in spoken_chunks(reply) or ["I'm done, but there is nothing to say about it."]:
+        chunks = spoken_chunks(reply) or ["I'm done, but there is nothing to say about it."]
+        self.last_answer, self.last_answer_at = chunks, time.monotonic()
+        for chunk in chunks:
             self.append("commentary", chunk, did)
 
     async def _watch(self) -> None:

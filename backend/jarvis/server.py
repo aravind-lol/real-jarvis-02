@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+from datetime import datetime
 import re
+import shlex
 import sys
 import json
 import os
@@ -124,6 +126,10 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
     S.tel = TelephonyManager(settings, S.brain, stt, tts, vad_factory, S.engine.emit, tools=tools)
     S.live = None
     S.engine.live_call = _live_switch
+    if mic_factory is None:                         # the real thing keeps one long-lived MausBot thread across restarts
+        S.engine.thread_save = _save_thread
+        S.engine.conversation.on_thread = _save_thread
+        S.engine.conversation.thread = _load_thread()
     S.reminders.on_due = lambda r: (S.engine.emit({"type": "reminder", "reminder": r}),
                                     S.engine.say_now(f"Reminder: {r['text']}."))
     tools.pomodoro.on_phase = _pomodoro_phase
@@ -936,7 +942,33 @@ async def ws(websocket: WebSocket):
 
 # ---------------- live calls (livecall.py): Gemini Live talks, the brain does the work ----------------
 CALL_PAGE = Path(__file__).with_name("call.html")
-CALL_PROFILE = "edge-call"
+CALL_PROFILE = "brave-call"
+BRAVE_PATHS = [os.path.expandvars(p) for p in (
+    r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")]
+
+
+THREAD_FILE = DATA_DIR / "mausbot-thread.json"
+THREAD_KEEP_S = 30 * 60      # a MausBot thread idle longer than this takes 30 s or more to wake: a new one wakes in 10-17 s
+
+
+def _load_thread() -> str | None:
+    """The MausBot thread Spidey was talking in before it stopped, if that was recent: MausBot still has it awake."""
+    try:
+        data = json.loads(THREAD_FILE.read_text(encoding="utf-8"))
+        thread, at = data.get("thread"), float(data.get("at", 0))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    fresh = time.time() - at < THREAD_KEEP_S
+    return thread if fresh and isinstance(thread, str) and re.fullmatch(r"[\w-]{1,128}", thread) else None
+
+
+def _save_thread(thread: str | None) -> None:
+    try:
+        THREAD_FILE.write_text(json.dumps({"thread": thread, "at": time.time()}), encoding="utf-8")
+    except OSError:
+        pass
 
 
 async def _live_handle(text: str) -> str:
@@ -960,6 +992,9 @@ async def _live_switch(on: bool) -> str:
     if S.live is not None:
         return "We're already on a call. It's in the call window."
     S.live = LiveCall(_live_handle, _live_end)
+    S.live.mark("start requested")
+    S.live.token_task = asyncio.get_running_loop().create_task(_mint_token(S.live))   # ready before the window is
+    S.engine.conversation.warm_soon()               # and so is the MausBot thread, while the call connects
     S.engine.stop_listening()                       # the call window has the microphone now
     S.engine.say_hook = lambda text: (S.live.append("commentary", text) or True) if S.live else False
     S.engine.emit({"type": "live", "on": True})
@@ -967,27 +1002,43 @@ async def _live_switch(on: bool) -> str:
     return "Calling. Talk to me in the call window."
 
 
+async def _mint_token(call: LiveCall) -> dict:
+    token = {**await live_token(gemini_key()), "session": call.id}
+    call.mark("token received from Google")
+    return token
+
+
 def _live_end() -> None:
     call, S.live = getattr(S, "live", None), None
     if call is None:
         return
+    if call.token_task is not None:
+        call.token_task.cancel()
     call.close()
+    try:                                            # when each step happened: timings only, never what was said
+        with (DATA_DIR / "live-timing.log").open("a", encoding="utf-8") as f:
+            f.write(f"--- call {datetime.now():%Y-%m-%d %H:%M:%S}\n{call.timeline()}\n")
+    except OSError:
+        pass
     S.engine.say_hook = None
     S.engine.emit({"type": "live", "on": False})
     threading.Thread(target=_close_call_window, args=(3.0,), daemon=True, name="call-window").start()
 
 
 def _open_call_window() -> None:
-    """The call in a small Edge app window of its own (its own profile; the page may use the microphone)."""
-    from .browser import EDGE_PATHS
-    edge = next((e for e in EDGE_PATHS if os.path.exists(e)), None)
-    if edge is None:
+    """The call in a small Brave app window of its own (its own profile; the page may use the microphone)."""
+    brave = next((b for b in BRAVE_PATHS if os.path.exists(b)), None)
+    if brave is None:
+        S.engine.emit({"type": "error", "message": "Live calls need Brave: install it from brave.com, then start the call again."})
+        _live_end()
         return
-    url = f"http://127.0.0.1:{PORT}/call?token={api_token()}"
-    # A guest session: no sign-in, no sync and nothing kept (a helper window must not pick up your Microsoft account).
-    subprocess.Popen([edge, f"--app={url}", f"--user-data-dir={DATA_DIR / CALL_PROFILE}", "--guest", "--no-first-run",
+    url = f"http://127.0.0.1:{PORT}/call?token={api_token()}" + ("&debug=1" if os.environ.get("SPIDEY_CALL_DEBUG") else "")
+    # A guest session: no sign-in, no sync and nothing kept (a helper window must not pick up an account).
+    subprocess.Popen([brave, f"--app={url}", f"--user-data-dir={DATA_DIR / CALL_PROFILE}", "--guest", "--no-first-run",
                       "--disable-sync", "--no-default-browser-check", "--use-fake-ui-for-media-stream",
-                      "--test-type", "--autoplay-policy=no-user-gesture-required", "--window-size=380,540"], close_fds=True)
+                      "--test-type", "--autoplay-policy=no-user-gesture-required", "--window-size=380,540",
+                      *shlex.split(os.environ.get("SPIDEY_CALL_BROWSER_FLAGS", ""), posix=False)],   # extra flags, for testing
+                     close_fds=True)
 
 
 def _close_call_window(after: float = 0.0) -> None:
@@ -995,7 +1046,7 @@ def _close_call_window(after: float = 0.0) -> None:
     import psutil
     for proc in psutil.process_iter(["name", "cmdline"]):
         try:
-            if (proc.info["name"] or "").lower() == "msedge.exe" and CALL_PROFILE in " ".join(proc.info["cmdline"] or []):
+            if (proc.info["name"] or "").lower() == "brave.exe" and CALL_PROFILE in " ".join(proc.info["cmdline"] or []):
                 proc.terminate()
         except (psutil.Error, OSError):
             pass
@@ -1021,8 +1072,11 @@ async def live_end():
 async def live_token_route():
     if S.live is None:
         raise HTTPException(409, "no live call")
+    call = S.live
+    call.mark("window asked for its token")
     try:
-        return {**await live_token(gemini_key()), "session": S.live.id}
+        task, call.token_task = call.token_task, None      # the first token was minted when the call started
+        return await task if task is not None else await _mint_token(call)
     except Exception as exc:                        # noqa: BLE001 — a bad key, no internet, Google's limits
         S.engine.emit({"type": "error", "message": f"Live call could not start: {type(exc).__name__}"})
         _live_end()

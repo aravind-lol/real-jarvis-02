@@ -131,11 +131,89 @@ def test_no_key_no_call(client, monkeypatch):
 
 def test_a_call_starts_relays_and_ends(client, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    minted = []
+
+    async def fake_token(key):
+        minted.append(key)
+        return {"token": f"auth_tokens/t{len(minted)}", "model": "models/m", "ws_url": "wss://x"}
+    monkeypatch.setattr(server, "live_token", fake_token)
     assert client.post("/api/live/start").json()["on"] is True
     assert client.get("/api/overlay").json()["live"] is True
     session = server.S.live.id
     assert client.post("/api/live/relay", json={"session": "nope"}).json() == {"commands": [{"type": "close"}], "closed": True}
     assert client.post("/api/live/relay", json={"session": session}).json()["closed"] is False
     assert client.get("/call").status_code == 200 and "Hang up" in client.get("/call").text
+    first = client.post("/api/live/token").json()                    # minted at call start, so already there
+    assert first["token"] == "auth_tokens/t1" and first["session"] == session and len(minted) == 1
+    assert client.post("/api/live/token").json()["token"] == "auth_tokens/t2"   # a fresh session needs a fresh token
     client.post("/api/live/end")
     assert server.S.live is None and client.get("/api/overlay").json()["live"] is False
+
+
+def test_a_stalled_token_request_is_tried_again():
+    import httpx
+    tries = []
+
+    def handler(request):
+        tries.append(1)
+        if len(tries) == 1:
+            raise httpx.ConnectTimeout("slow", request=request)
+        return httpx.Response(200, json={"name": "auth_tokens/abc"})
+    token = asyncio.run(livecall.live_token("k", httpx.AsyncClient(transport=httpx.MockTransport(handler)), stagger=0.01))
+    assert token["token"] == "auth_tokens/abc" and len(tries) >= 2
+
+
+def test_a_backup_token_request_wins_over_a_stalled_first_one():
+    import httpx
+
+    async def go():
+        calls = []
+
+        async def handler(request):
+            calls.append(1)
+            if len(calls) == 1:
+                await asyncio.sleep(30)                       # the first connection stalls
+            return httpx.Response(200, json={"name": f"auth_tokens/try{len(calls)}"})
+        return await livecall.live_token("k", httpx.AsyncClient(transport=httpx.MockTransport(handler)), stagger=0.05), calls
+    token, calls = asyncio.run(go())
+    assert token["token"] == "auth_tokens/try2" and len(calls) == 2
+
+
+def test_a_bad_key_fails_at_once_without_backups():
+    import httpx
+    tries = []
+
+    def handler(request):
+        tries.append(1)
+        return httpx.Response(400, json={"error": "API key not valid"})
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(livecall.live_token("bad", httpx.AsyncClient(transport=httpx.MockTransport(handler)), stagger=0.05))
+    assert len(tries) == 1
+
+
+def test_a_second_delegation_with_no_new_words_gets_the_answer_again(monkeypatch):
+    """Gemini sometimes takes the answer it was just given for a new question and delegates it: the voice is handed the
+    answer again to say, not told to ask the user to repeat themselves."""
+    monkeypatch.setattr(livecall, "DELEGATION_SETTLE_S", 0.01)
+
+    async def script(call):
+        call.receive([{"type": "heard", "text": "capital of japan", "startMs": 1, "endMs": 2},
+                      {"type": "delegate", "id": "c1", "atMs": 3}], 0)
+        await asyncio.sleep(0.15)
+        call.receive([{"type": "delegate", "id": "c2", "atMs": 5000}], 2)           # nothing new was said
+        await asyncio.sleep(0.15)
+    commands, asked, _ = run_call(script, handle_reply="The capital of Japan is Tokyo.")
+    said = [c["content"] for c in commands]
+    assert asked == ["capital of japan"]
+    assert said[-1].startswith(livecall.LIVE_COPY["sayResult"]) and "Tokyo" in said[-1] and livecall.LIVE_COPY["notHeard"] not in said
+
+
+def test_a_remembered_thread_is_used_only_while_it_is_recent(tmp_path, monkeypatch):
+    import json, time
+    monkeypatch.setattr(server, "THREAD_FILE", tmp_path / "thread.json")
+    server._save_thread("abc-123")
+    assert server._load_thread() == "abc-123"
+    (tmp_path / "thread.json").write_text(json.dumps({"thread": "abc-123", "at": time.time() - 3 * 3600}))
+    assert server._load_thread() is None                       # idle for hours: MausBot would take far too long to wake it
+    (tmp_path / "thread.json").write_text(json.dumps({"thread": "../../x", "at": time.time()}))
+    assert server._load_thread() is None

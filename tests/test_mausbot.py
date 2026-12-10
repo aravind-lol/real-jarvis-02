@@ -161,3 +161,47 @@ def test_a_new_conversation_starts_a_new_thread(settings):
 def test_phone_callers_who_arent_the_owner_never_reach_the_brain(settings):
     conv = Conversation(settings, None, None, "phone")
     assert say(conv, "how are you doing today") == SAY_BRAIN["no_brain"]
+
+
+# ---------------------------------------------------------------- a long-lived thread, kept warm
+def test_the_thread_is_remembered_and_a_lost_one_is_replaced(settings):
+    saved = []
+
+    class Lost(FakeBrain):
+        async def ask(self, text, thread=None, spoken=False):
+            if thread == "gone":
+                self.calls.append(text)
+                return Reply(state="error")            # MausBot no longer has that thread
+            return await super().ask(text, thread, spoken)
+    brain = Lost(["Hello again."])
+    conv = _conv(settings, brain)
+    conv.on_thread = saved.append
+    conv.thread = "gone"
+    assert say(conv, "how are you doing today") == "Hello again."
+    assert conv.thread == "thread-1" and saved[0] is None and saved[-1] == "thread-1"   # dropped the dead thread, kept the new one
+    say(conv, "start a new conversation")
+    assert conv.thread is None and saved[-1] is None
+
+
+def test_a_call_wakes_an_idle_thread_before_the_first_request(settings):
+    async def go():
+        brain = FakeBrain(["ready", "Doing well."])
+        conv = _conv(settings, brain)
+        conv.warm_soon()                                 # no thread yet: wake one
+        first = " ".join([s async for s in conv.reply("how are you doing today")])   # waits for the warm-up, same thread
+        return brain, conv, first
+    brain, conv, first = run(go())
+    assert "ready" in brain.calls[0] and brain.calls[1] == "how are you doing today"
+    assert brain.threads == [None, "thread-1"] and first == "Doing well."
+
+
+def test_a_recently_used_thread_is_not_woken_again(settings):
+    brain = FakeBrain(["Hi."])
+    conv = _conv(settings, brain)
+    say(conv, "how are you doing today")
+
+    async def go():
+        conv.warm_soon()
+        await asyncio.sleep(0.05)
+    run(go())
+    assert len(brain.calls) == 1

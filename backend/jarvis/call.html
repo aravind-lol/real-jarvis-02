@@ -47,6 +47,7 @@ var HEARD_WAIT_MS=2000;         // ...and this long at most, since a call can co
 var DELEGATE_ANSWER_MS=8000;    // how long a delegate call waits for jarvis.py's first word on it; later words arrive as updates
 var HOLD_WHILE_HEARD_MS=8000;   // words for the voice wait while the person is mid-sentence, but no longer than this
 var PREFIX='[Spidey]';
+var DEBUG=new URLSearchParams(location.search).get('debug')==='1';   // test runs only: also report what the voice said
 var MAX_RECONNECTS=12;          // Gemini ends each connection after about 10 minutes; the call goes on over a new one, this many times at most
 var WORKLET='registerProcessor("spidey-mic",class extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}});';
 var JSONH={'Content-Type':'application/json','x-jarvis-token':new URLSearchParams(location.search).get('token')||''};
@@ -84,6 +85,7 @@ async function start(text){
   handle=null;retries=0;filled=0;working=false;speaking=false;turnDone=true;
   heard=shownHeard=said='';heardThisTurn=false;heldCalls=[];cancelled.clear();waiting={};callsAfterHandle.clear();unknownCalls.clear();
   outbox=[];events=[];delivered=0;heldWords=[];
+  connect(true).catch(function(e){if(g===gen)fail(e)});   // the line to Gemini comes up while the microphone starts
   try{
     var mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
     if(g!==gen)return mic.getTracks().forEach(function(t){t.stop()});
@@ -96,7 +98,6 @@ async function start(text){
     if(g!==gen)return;
     node=new AudioWorkletNode(micCtx,'spidey-mic');node.port.onmessage=function(e){onMic(e.data)};
     micCtx.createMediaStreamSource(stream).connect(node);
-    await connect(true);
   }catch(e){if(g===gen)fail(e)}
 }
 
@@ -111,6 +112,7 @@ async function connect(fresh){
   if(g!==gen)return;
   var s=new WebSocket(sess.ws_url+'?access_token='+encodeURIComponent(sess.token)),up=false;
   s.binaryType='arraybuffer';ws=s;
+  setTimeout(function(){if(ws===s&&!up&&g===gen){try{s.close()}catch(x){}}},5000);   // a stalled connection is tried again
   s.onopen=function(){s.send(JSON.stringify({setup:{model:sess.model,sessionResumption:handle?{handle:handle}:{}}}))};
   s.onmessage=function(e){
     var m;try{m=JSON.parse(typeof e.data==='string'?e.data:new TextDecoder().decode(e.data))}catch(x){return}
@@ -151,12 +153,13 @@ function onMessage(m){
     ((c.modelTurn&&c.modelTurn.parts)||[]).forEach(function(p){
       var d=p.inlineData;
       if(!d||!d.data||String(d.mimeType).indexOf('audio/')!==0)return;
+      if(sentAwaitingAudio){sentAwaitingAudio=false;relay({type:'note',what:'first audio after our last message'})}
       finishHeardUnlessHeld();turnDone=false;play(d.data);
-      if(!speaking){speaking=true;spokeAt=now()}
+      if(!speaking){speaking=true;spokeAt=now();relay({type:'note',what:'voice audio started'})}
     });
     var o=c.outputTranscription&&c.outputTranscription.text;
     if(o){finishHeardUnlessHeld();if(saidDone){said='';saidDone=false}said+=o}
-    if(c.interrupted||c.turnComplete)saidDone=true;
+    if(c.interrupted||c.turnComplete){saidDone=true;relay({type:'note',what:c.interrupted?'Gemini: interrupted':'Gemini: turn complete'})}
     if(c.interrupted){heardThisTurn=false;hush();turnDone=true;playbackIdle()}  // the user talked over Jarvis
     if(c.turnComplete){finishHeardUnlessHeld();heardThisTurn=false;turnDone=true;if(!playing.size)playbackIdle()}
   }
@@ -168,6 +171,7 @@ function onMessage(m){
   }
   var calls=(m.toolCall&&m.toolCall.functionCalls)||[];
   if(calls.length){
+    relay({type:'note',what:'Gemini: tool call received'});
     // jarvis.py reads the request from what it heard, so that goes first: Gemini may send the call before the words.
     calls.forEach(function(call){callsAfterHandle.add(call.id||'')});
     heldCalls=heldCalls.concat(calls);
@@ -218,6 +222,7 @@ function delegate(callId){
 // What this page reports to jarvis.py, in order; a retried batch carries its first one's number, so none is applied twice.
 function relay(event){
   if(!on)return;
+  event.t=now();   // the page's own clock, so the server can tell a late report from a late event
   events.push(event);
   if(!flushing){flushing=true;flushRelay(gen).then(function(){flushing=false})}
 }
@@ -279,11 +284,19 @@ function wire(m){
   return t.epoch===epoch&&!unknownCalls.has(t.id)?{toolResponse:{functionResponses:[{id:t.id,name:t.name,response:{result:t.text,scheduling:'WHEN_IDLE'}}]}}
     :{clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+t.text}]}],turnComplete:true}};
 }
+// The voice is busy while its audio is still scheduled to play (plus a short grace between chunks). Gemini can keep its
+// turn open for ten seconds after it stopped speaking, so waiting for the turn to end would hold an answer back.
+function voiceBusy(){return !!outCtx&&nextAt>0&&outCtx.currentTime<nextAt+0.6}
+var flushTimer=null,sentAwaitingAudio=false;
 function flush(){
   while(ready&&ws&&ws.readyState===1&&outbox.length){
     var m=wire(outbox[0]);
-    if(speaking&&m.clientContent)return;
+    if(m.clientContent&&voiceBusy()){
+      if(!flushTimer)flushTimer=setTimeout(function(){flushTimer=null;flush()},Math.max(150,(nextAt+0.6-outCtx.currentTime)*1000+60));
+      return;
+    }
     outbox.shift();ws.send(JSON.stringify(m));
+    if(m.clientContent||m.toolResponse){sentAwaitingAudio=true;relay({type:'note',what:m.toolResponse?'tool answer sent to the voice':'update sent to the voice'})}
   }
 }
 function send(m){if(ready&&ws&&ws.readyState===1)ws.send(JSON.stringify(m))}
@@ -311,14 +324,14 @@ function hush(){playing.forEach(function(src){src.onended=null;try{src.stop()}ca
 function playbackIdle(){
   if(!speaking||!turnDone)return;
   speaking=false;level=0;
-  relay({type:'spoke',startMs:spokeAt,endMs:now()});
+  relay({type:'spoke',startMs:spokeAt,endMs:now(),words:(said||'').split(/\s+/).filter(Boolean).length,say:DEBUG?(said||'').slice(0,240):''});
   flush();
 }
 
 function fail(e){console.error('live call',e);failed=String(e&&e.message||e);post('/live/failed',{error:failed}).catch(function(){});ended()}
 function stop(){
   on=false;gen++;ready=false;speaking=false;working=false;level=0;
-  clearHeldTimers();if(holdTimer)clearTimeout(holdTimer);holdTimer=null;
+  clearHeldTimers();if(holdTimer)clearTimeout(holdTimer);holdTimer=null;if(flushTimer)clearTimeout(flushTimer);flushTimer=null;
   Object.keys(waiting).forEach(function(id){waiting[id](null)});waiting={};
   if(ws){try{ws.close(1000)}catch(e){}}ws=null;
   hush();

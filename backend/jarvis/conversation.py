@@ -51,6 +51,8 @@ SAY_BRAIN = {
 BRAIN_TOOLS = frozenset({"think", "plan", "plan_stop", "plan_status", "research", "research_stop", "research_status",
                          "browser_task", "guide", "web_answer", "remember", "recall", "forget", "forget_all", "draw"})
 FOLLOW_S = 10 * 60                # a long MausBot job is followed this long, then left to MausBot's window
+WARM_IDLE_S = 45                  # a MausBot thread idle this long answers its next message slowly (about 9-17 s, not 2 s)
+WARM_TEXT = "[Spidey is starting a live call with the user. Reply with the single word: ready.]"
 
 
 # Requests JARVIS can't do: answer honestly, and offer the nearest thing it can do (asked as a yes/no).
@@ -1474,6 +1476,9 @@ class Conversation:
         self.settings = settings
         self.brain = brain                       # MausBot; None for phone callers who aren't the owner
         self.thread: str | None = None           # this conversation's thread in MausBot
+        self.on_thread = None                    # set by the server: remembers the thread across restarts
+        self.last_brain_at = 0.0                 # when the brain last answered (a thread idle for a while is slow to wake)
+        self._warm_task: asyncio.Task | None = None
         self.tools = tools
         self.channel = channel
         self.history: list[dict] = []
@@ -1574,14 +1579,56 @@ class Conversation:
         MausBot's own answer (False: a line about why there's no answer yet)."""
         if self.brain is None:
             return SAY_BRAIN["no_brain"], False
+        if self._warm_task is not None:               # a warm-up in flight finishes first: a thread takes one message at a time
+            try:
+                await asyncio.wait([self._warm_task])
+            except Exception:                         # noqa: BLE001 — a task from another event loop: just carry on
+                pass
+            self._warm_task = None
         spoken = self.channel == "phone" or self.settings.get("io_mode") != "chat"
         reply = await self.brain.ask(request, self.thread, spoken=spoken)
-        self.thread = reply.thread or self.thread
+        if reply.state == "error" and self.thread:    # the thread is gone (deleted in MausBot): start a new one
+            self._set_thread(None)
+            reply = await self.brain.ask(request, None, spoken=spoken)
+        self.last_brain_at = time.monotonic()
+        self._set_thread(reply.thread or self.thread)
+        if self.on_thread:
+            self.on_thread(self.thread)               # remembered with the time: a thread idle for long is slow to wake
         if reply.state == "working" and reply.thread:
             self._follow_later(reply.thread)
         if reply.state == "done" and reply.text:
             return reply.text, True
         return SAY_BRAIN.get(reply.state, SAY_BRAIN["error"]), False
+
+    def _set_thread(self, thread: str | None) -> None:
+        if thread != self.thread:
+            self.thread = thread
+            if self.on_thread:
+                self.on_thread(thread)
+
+    def warm_soon(self) -> None:
+        """Wake the MausBot thread in the background before a call needs it: a thread idle for a while takes 9-17 s to
+        answer its next message, and a call connects in about 6 s. Does nothing when the thread was used a moment ago."""
+        if self.brain is None or not getattr(self.brain, "configured", False) or self._warm_task is not None:
+            return
+        if self.thread and time.monotonic() - self.last_brain_at < WARM_IDLE_S:
+            return
+
+        async def warm() -> None:
+            try:
+                reply = await self.brain.ask(WARM_TEXT, self.thread)
+                if reply.state == "error" and self.thread:
+                    self._set_thread(None)
+                    reply = await self.brain.ask(WARM_TEXT, None)
+                if reply.thread:
+                    self._set_thread(reply.thread)
+                self.last_brain_at = time.monotonic()
+            except Exception:                         # noqa: BLE001 — warming is best effort
+                pass
+        try:
+            self._warm_task = asyncio.get_running_loop().create_task(warm())
+        except RuntimeError:
+            self._warm_task = None
 
     def _follow_later(self, thread: str) -> None:
         """A MausBot job that outlasted the wait: keep asking in the background, and say the answer when it comes."""
@@ -1907,7 +1954,7 @@ class Conversation:
         elif name == "reset_conversation":
             self.history.clear()
             self.pending = None
-            self.thread = None              # a fresh thread in MausBot too
+            self._set_thread(None)          # a fresh thread in MausBot too
             result = ToolResult("Okay, fresh start. What do you need?")
         elif name == "live_call":
             result = ToolResult(await self.live_call(bool(args.get("on"))) if self.live_call and self.channel == "local"
