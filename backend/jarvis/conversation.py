@@ -37,20 +37,30 @@ _TYPING_END_HEARD = re.compile(r"^\W*(?:and|ends?|ended)\W*$", re.I)   # how spe
 TYPING_IDLE_S = 180               # typing mode switches itself off after this long with nothing to type
 NO = re.compile(r"^\W*(no|nope|nah|don't|do not|cancel|stop|never mind|negative)\b", re.I)
 SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+# Spoken as the brain itself, in the first person: talking to Spidey is talking to your MausBot bot.
 SAY_BRAIN = {
-    "done": "MausBot finished, but had nothing to say.",
-    "working": "MausBot is still working on that. I'll tell you when it's done.",
-    "needs_approval": "MausBot needs your OK in its window before it goes on.",
+    "done": "Done, sir, though I've nothing to add.",
+    "working": "I'm on it, sir. It's taking a little while, so I'll tell you the moment it's done.",
+    "needs_approval": "I need your OK for that first, sir. It's waiting in the MausBot window.",
     "not_set_up": "My brain isn't connected yet. Run setup.bat and give it your MausBot Bot API address and key.",
-    "offline": "I can't reach MausBot, and it didn't start. The reason is in the MausBot launch log.",
-    "refused": "MausBot turned down my key. Run setup.bat and check the Bot API key.",
-    "error": "MausBot didn't give me an answer just now. Try again?",
+    "offline": "I can't wake my brain up, sir. MausBot didn't start; the reason is in the MausBot launch log.",
+    "refused": "MausBot turned down my key, sir. Run setup.bat and check the Bot API key.",
+    "error": "Sorry, sir, I lost my train of thought there. Try me again?",
     "no_brain": "Sorry, I can only take messages from my owner on this line.",
 }
 # Requests whose answer is the brain's: MausBot gets the person's own words for them.
 BRAIN_TOOLS = frozenset({"think", "plan", "plan_stop", "plan_status", "research", "research_stop", "research_status",
                          "browser_task", "guide", "web_answer", "remember", "recall", "forget", "forget_all", "draw"})
-FOLLOW_S = 10 * 60                # a long MausBot job is followed this long, then left to MausBot's window
+FOLLOW_S = 30 * 60                # a long or waiting MausBot job is followed this long, then left to MausBot's window
+BUSY_S = 2.5                      # MausBot saying "working" faster than this means the thread was already busy
+QUICK_S = 1.5                     # no answer by then: a short "one moment" instead of silence (voice only)
+HOLD_ON = ("One moment, sir.", "Let me think.", "Just a second, sir.", "Give me a moment.")
+_ASK_STATUS = re.compile(r"\b(?:what|which)\b.{0,25}\b(?:working|doing|busy)\b|\bon what\b.{0,25}\bworking\b|"
+                         r"\b(?:any|an)\s+update\b|\b(?:progress|status)\b|\bis it (?:done|ready|finished)\b|"
+                         r"\bstill working\b|\bhow(?:'s| is) it going\b", re.I)
+_TEAM_STATUS = re.compile(r"\b(?:team|everyone|every bot|all (?:the |my )?bots|the bots|other bots)\b", re.I)
+_APPROVE = re.compile(r"^\W*(?:ok(?:ay)?|yes|yeah|yep|sure|approve(?:d)?|go ahead|do it|allow(?:ed)?|fine|go)\b[\w\s]{0,20}$",
+                      re.I)
 WARM_IDLE_S = 45                  # a MausBot thread idle this long answers its next message slowly (about 9-17 s, not 2 s)
 WARM_TEXT = "[Spidey is starting a live call with the user. Reply with the single word: ready.]"
 
@@ -1466,6 +1476,17 @@ def _safe_args(args: dict) -> str:
     return json.dumps(shown, default=str)
 
 
+def _topic(request: str) -> str:
+    """'can you tell me about hermes agent' -> 'Hermes agent': a few words to name a request out loud."""
+    t = re.sub(r"^\W*(?:hey|hi|ok(?:ay)?|so|please|spidey|jarvis)\W+", "", request.strip(), flags=re.I)
+    t = re.sub(r"^(?:can|could|would|will) you\s+|^please\s+|^i want you to\s+", "", t, flags=re.I)
+    t = re.sub(r"^(?:tell me|find out|look up|search(?: for)?|check|research|explain)\s+(?:about\s+)?", "", t, flags=re.I)
+    t = re.sub(r"[?.!]+$", "", t).strip()
+    words = t.split()
+    t = " ".join(words[:7]) + ("…" if len(words) > 7 else "")
+    return f"“{t}”" if t else "that"
+
+
 class Conversation:
     def __init__(self, settings: Settings, brain: MausBot | None, tools: ToolBox | None, channel: str = "local"):
         self.id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
@@ -1497,6 +1518,11 @@ class Conversation:
         self._recent_memes: list[str] = []   # the last few meme templates shown (so the next one is different)
         self._meme_turn = 0                  # replies so far (meme_rate "sometimes": about every third one)
         self.say_later = None                # set by the server: speak a line outside a turn (MausBot's late answers)
+        self.show_brain = None               # set by the server: bring the MausBot window to the front (approvals)
+        self.jobs: dict[str, dict] = {}      # MausBot threads still busy: {thread: {"text", "since", "state", "bot", ...}}
+        self.team: dict = {}                 # set by the server: other MausBot bots by name (mausbot.team_from_env)
+        self.team_names: list[str] = []      # every bot's name in MausBot, connected or not (mausbot.bot_names)
+        self.bot_threads: dict[str, str] = {}   # one MausBot thread per team bot
         self.live_call = None                # set by the engine: start (True) or end (False) a live call, returns what to say
 
     @property
@@ -1579,6 +1605,25 @@ class Conversation:
         MausBot's own answer (False: a line about why there's no answer yet)."""
         if self.brain is None:
             return SAY_BRAIN["no_brain"], False
+        if (self.jobs or _TEAM_STATUS.search(request)) and _ASK_STATUS.search(request) and len(request) < 80:
+            return self._jobs_status(), True
+        bot, words = self._addressed(request)
+        if bot:
+            return await self._ask_bot(bot, words)
+        waiting = [j for j in self.jobs.values() if j["state"] == "needs_approval"]
+        if waiting and _APPROVE.match(request):
+            if self.show_brain:
+                self.show_brain()
+            return (f"I've brought up the MausBot window, sir. Approve {waiting[-1]['topic']} there and I'll carry on."
+                    if self.show_brain else SAY_BRAIN["needs_approval"]), True
+        note = ""
+        if self.thread in self.jobs:                  # that thread is busy (working, or waiting for an OK): never get stuck
+            job = self.jobs[self.thread]               # behind it; this request starts a fresh one, the old one is followed
+            if not job.get("reminded"):
+                job["reminded"] = True
+                note = (f" By the way, {job['topic']} is still waiting for your OK in the MausBot window."
+                        if job["state"] == "needs_approval" else f" And I'm still working on {job['topic']}.")
+            self._set_thread(None)
         if self._warm_task is not None:               # a warm-up in flight finishes first: a thread takes one message at a time
             try:
                 await asyncio.wait([self._warm_task])
@@ -1586,7 +1631,17 @@ class Conversation:
                 pass
             self._warm_task = None
         spoken = self.channel == "phone" or self.settings.get("io_mode") != "chat"
+        sent = time.monotonic()
         reply = await self.brain.ask(request, self.thread, spoken=spoken)
+        if reply.state in ("working", "needs_approval") and self.thread and time.monotonic() - sent < BUSY_S:
+            # "busy" straight back: the thread is still held by an earlier job (one from before a restart, say),
+            # not by this request. Keep following that one, and ask this on a fresh thread.
+            old = self.thread
+            self.jobs.setdefault(old, {"text": "", "topic": "an earlier request", "since": sent, "state": reply.state,
+                                       "told": True, "reminded": True})
+            self._follow_later(old)
+            self._set_thread(None)
+            reply = await self.brain.ask(request, None, spoken=spoken)
         if reply.state == "error" and self.thread:    # the thread is gone (deleted in MausBot): start a new one
             self._set_thread(None)
             reply = await self.brain.ask(request, None, spoken=spoken)
@@ -1594,11 +1649,86 @@ class Conversation:
         self._set_thread(reply.thread or self.thread)
         if self.on_thread:
             self.on_thread(self.thread)               # remembered with the time: a thread idle for long is slow to wake
-        if reply.state == "working" and reply.thread:
+        if reply.state in ("working", "needs_approval") and reply.thread:
+            self.jobs[reply.thread] = {"text": request, "topic": _topic(request), "since": time.monotonic(),
+                                       "state": reply.state, "told": reply.state == "needs_approval"}
             self._follow_later(reply.thread)
+            self._jobs_changed()
+            if reply.state == "needs_approval":
+                return f"I need your OK before I go on with {self.jobs[reply.thread]['topic']}, sir. " \
+                       "It's waiting in the MausBot window.", False
+            return random.choice(("Give me a moment on that, sir. I'll come back to you.",
+                                  "That needs a bit more thought, sir. I'll come back to you shortly.",
+                                  "Working on it, sir. I'll tell you as soon as I have it.")), False
         if reply.state == "done" and reply.text:
-            return reply.text, True
+            return reply.text + note, True
         return SAY_BRAIN.get(reply.state, SAY_BRAIN["error"]), False
+
+    def _jobs_status(self) -> str:
+        """What's still open across every bot, said plainly: 'what are you working on?' gets the truth."""
+        if not self.jobs:
+            who = ", ".join(["Jarvis", *self.team]) if self.team else ""
+            return "Nothing's running right now, sir." + (f" Connected and ready: {who}." if who else "")
+        parts = []
+        for job in self.jobs.values():
+            mins = int((time.monotonic() - job["since"]) // 60)
+            ago = "just now" if mins < 1 else "a minute ago" if mins == 1 else f"{mins} minutes ago"
+            who = f"{job['bot']} is on " if job.get("bot") else ("I'm on " if len(self.jobs) == 1 else "I'm on ")
+            parts.append(f"{who}{job['topic']}, asked {ago}: " + (
+                "waiting for your OK in the MausBot window" if job["state"] == "needs_approval" else "still in progress"))
+        return ("" if len(parts) == 1 else "Here's where things stand, sir. ") + "; ".join(parts) + "."
+
+    def _jobs_changed(self) -> None:
+        """Live status for the panel and the floating bot: every open job, which bot has it, and its state."""
+        if self.notify:
+            now = time.monotonic()
+            self.notify({"type": "jobs", "jobs": [
+                {"bot": j.get("bot") or "Jarvis", "topic": j["topic"].strip("“”"), "state": j["state"],
+                 "seconds": int(now - j["since"])} for j in self.jobs.values()]})
+
+    def _addressed(self, request: str) -> tuple[str | None, str]:
+        """'ask Coach to prep me for Acme', 'tell Relay …', 'Coach, …': the bot's name and the request itself.
+        Jarvis is the main brain, so a request for Jarvis just goes the usual way."""
+        names = {n.lower(): n for n in [*self.team_names, *self.team] if n.lower() != "jarvis"}
+        if not names:
+            return None, request
+        alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        m = re.match(rf"^\W*(?:(?:please\s+)?(?:ask|tell|have|get|let|message)\s+({alt})\b\s*(?:to\s+|if\s+|whether\s+|that\s+)?"
+                     rf"|({alt})\s*[,:]\s*)(.+)$", request.strip(), re.I)
+        if not m:
+            return None, request
+        name = names[(m.group(1) or m.group(2)).lower()]
+        return name, m.group(3).strip()
+
+    async def _ask_bot(self, name: str, request: str) -> tuple[str, bool]:
+        """Hand work to another MausBot bot and keep track of it. A bot whose Bot API isn't turned on yet: the request
+        goes to Jarvis instead, and Spidey says so."""
+        member = self.team.get(name)
+        if member is None:
+            text, ok = await self._ask(f"[The user asked for your {name} bot, which Spidey can't reach directly.] {request}")
+            return f"{name} isn't connected to me yet, sir, so I took it myself. {text}", ok
+        spoken = self.channel == "phone" or self.settings.get("io_mode") != "chat"
+        thread = self.bot_threads.get(name)
+        if thread in self.jobs:                       # that bot is still busy with an earlier job: a fresh thread
+            thread = None
+        reply = await member.ask(request, thread, spoken=spoken)
+        if reply.state == "error" and thread:
+            reply = await member.ask(request, None, spoken=spoken)
+        if reply.thread:
+            self.bot_threads[name] = reply.thread
+        if reply.state in ("working", "needs_approval") and reply.thread:
+            self.jobs[reply.thread] = {"text": request, "topic": _topic(request), "since": time.monotonic(),
+                                       "state": reply.state, "told": reply.state == "needs_approval", "bot": name}
+            self._follow_later(reply.thread, member)
+            self._jobs_changed()
+            if reply.state == "needs_approval":
+                return f"{name} needs your OK before it goes on, sir. It's waiting in the MausBot window.", False
+            return f"I've handed that to {name}, sir. I'll tell you when it's done.", False
+        if reply.state == "done" and reply.text:
+            return f"{name} says: {reply.text}", True
+        why = {"offline": "I can't reach it right now", "refused": "it turned down my key",
+               "not_set_up": "it isn't set up"}.get(reply.state, "it didn't give me an answer")
+        return f"Sorry, sir, {name} didn't answer: {why}.", False
 
     def _set_thread(self, thread: str | None) -> None:
         if thread != self.thread:
@@ -1630,26 +1760,42 @@ class Conversation:
         except RuntimeError:
             self._warm_task = None
 
-    def _follow_later(self, thread: str) -> None:
+    def _follow_later(self, thread: str, bot=None) -> None:
         """A MausBot job that outlasted the wait: keep asking in the background, and say the answer when it comes."""
+        brain = bot or self.brain
+
         async def follow():
             end = time.monotonic() + FOLLOW_S
-            while time.monotonic() < end:
-                await asyncio.sleep(3)
-                reply = await self.brain.follow(thread)
-                if reply.state == "working":
-                    continue
-                if reply.state == "done" and reply.text:
-                    said = " ".join(s for s in SENTENCE_SPLIT.split(speakable(reply.text)) if s)
-                    self.history.append({"role": "assistant", "content": said})
-                    self._log("assistant", said)
-                elif reply.state == "needs_approval":
-                    said = SAY_BRAIN["needs_approval"]
-                else:
+            try:
+                while time.monotonic() < end:
+                    await asyncio.sleep(3)
+                    reply = await brain.follow(thread)
+                    job = self.jobs.get(thread)
+                    if job is None:
+                        return
+                    if reply.state in ("working", "needs_approval"):
+                        if reply.state == "needs_approval" and not job["told"] and self.say_later:
+                            who = f"{job['bot']} needs" if job.get("bot") else "I need"
+                            self.say_later(f"{who} your OK to go on with {job['topic']}, sir. It's in the MausBot window.")
+                        job["told"] = job["told"] or reply.state == "needs_approval"
+                        if job["state"] != reply.state:
+                            job["state"] = reply.state
+                            self._jobs_changed()
+                        continue
+                    if reply.state == "done" and reply.text:
+                        answer = " ".join(s for s in SENTENCE_SPLIT.split(speakable(reply.text)) if s)
+                        took = time.monotonic() - job["since"]
+                        said = answer if took < 45 or not job["text"] else f"About {job['topic']}, sir. {answer}"
+                        if job.get("bot"):
+                            said = f"{job['bot']} is done with {job['topic']}, sir. {answer}"
+                        self.history.append({"role": "assistant", "content": said})
+                        self._log("assistant", said)
+                        if self.say_later:
+                            self.say_later(said)
                     return
-                if self.say_later and said:
-                    self.say_later(said)
-                return
+            finally:
+                if self.jobs.pop(thread, None) is not None:
+                    self._jobs_changed()
         try:
             task = asyncio.get_running_loop().create_task(follow())
         except RuntimeError:
@@ -2341,7 +2487,12 @@ class Conversation:
     async def _generate(self, t0: float, request: str) -> AsyncIterator[str]:
         """The brain's turn: MausBot gets the request, and its answer is spoken (a few sentences in voice mode)."""
         self.reply_kind = "chat"      # the natural cloud voice speaks the brain's replies
-        text, _ = await self._ask(request)
+        ask = asyncio.ensure_future(self._ask(request))
+        if self.channel == "phone" or self.settings.get("io_mode") != "chat":
+            done, _ = await asyncio.wait({ask}, timeout=QUICK_S)
+            if not done:
+                yield random.choice(HOLD_ON)          # no dead air while the brain thinks
+        text, _ = await ask
         self.metrics["llm_first_token"] = self.metrics["first_sentence"] = time.perf_counter() - t0
         sentences = [s for s in SENTENCE_SPLIT.split(speakable(text)) if s] or [text]
         if self.channel == "phone" or self.settings.get("io_mode") != "chat":

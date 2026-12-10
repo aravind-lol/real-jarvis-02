@@ -62,6 +62,33 @@ def save_key(var: str, key: str) -> None:
     os.environ[var] = key
 
 
+def add_team() -> bool:
+    """More MausBot bots for Spidey to hand work to ("ask Coach to..."): each needs its own Bot API turned on."""
+    from jarvis.mausbot import team_from_env
+    team = team_from_env()
+    print("\n  Spidey can also hand work to your other MausBot bots (\"ask Coach to prep me for Acme\")."
+          " Each bot needs its own Bot API turned on.")
+    if team:
+        print(f"  Already connected: {', '.join(team)}.")
+    added = False
+    while ask("  Add another bot now?  y/n", {"y": True, "yes": True, "n": False, "no": False}, "n"):
+        name = input("  Its name, as in MausBot (e.g. Coach): ").strip()
+        url = input("  Bot API address (http://...): ").strip()
+        key = getpass.getpass("  Bot API key (hidden), then Enter: ").strip()
+        if not re.fullmatch(r"[A-Za-z][\w -]{0,30}", name) or not re.fullmatch(r"https?://\S{4,300}", url) \
+                or not re.fullmatch(r"[\w\-.]{8,200}", key):
+            print("  That doesn't look right (name, address or key), so nothing was saved.")
+            continue
+        entries = [p for p in (os.environ.get("MAUSBOT_TEAM") or "").split(";")
+                   if p and p.partition("=")[0].strip().lower() != name.lower()]
+        save_key("MAUSBOT_TEAM", ";".join(entries + [f"{name}={url}|{key}"]))
+        print("  Testing it with one message...", end=" ", flush=True)
+        reply = asyncio.run(MausBot(url, key).ask("Reply with exactly: ready"))
+        print("works." if reply.state == "done" else f"no answer ({reply.state}). Saved anyway.")
+        added = True
+    return added
+
+
 def main() -> None:
     print("\n  Spidey setup\n  ------------\n")
     print("  1) Chat  - you type, Spidey answers in text. Silent and the lightest on the laptop")
@@ -94,6 +121,7 @@ def main() -> None:
             print("works." if reply.state == "done" else f"no answer ({reply.state}). It's saved anyway: check that "
                   "MausBot is running and the address and key are right.")
             restart = True
+    restart = add_team() or restart
     print()
     if restart and running():
         if ask("  Spidey is running. Restart it now so it picks up the brain? y/n", {"y": True, "n": False}, "y"):

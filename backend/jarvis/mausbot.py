@@ -12,14 +12,17 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
 WAIT_S = 50              # one request waits this long for the bot (MausBot's own default); then it's "still working"
 _THREAD = re.compile(r"^[\w-]{1,128}$")
 # What the bot is told about where its answer goes. Spidey reads replies aloud in voice mode.
-SPOKEN = "[Said to Spidey, the voice assistant on this laptop. Reply in one to three short spoken sentences, no markdown.]"
+SPOKEN = ("[Said aloud to you through Spidey, your voice on this laptop. Reply as yourself, warmly and naturally, like a "
+          "companion talking: one to three short spoken sentences, no markdown.]")
 
 
 @dataclass
@@ -96,3 +99,30 @@ class MausBot:
             reply = Reply(state="error", thread=thread)
         self.last_state = reply.state
         return reply
+
+
+# ---------------- the team: other MausBot bots Spidey can hand work to ----------------
+def team_from_env(env: dict | None = None) -> dict[str, MausBot]:
+    """More bots besides the main one, each with its own Bot API address and key (turned on per bot in MausBot):
+    MAUSBOT_TEAM=Coach=<address>|<key>;Relay=<address>|<key>. setup.bat can fill it in. Keys are never logged."""
+    env = os.environ if env is None else env
+    team: dict[str, MausBot] = {}
+    for part in (env.get("MAUSBOT_TEAM") or "").split(";"):
+        name, _, rest = part.partition("=")
+        url, _, key = rest.partition("|")
+        name = name.strip()
+        if re.fullmatch(r"[A-Za-z][\w -]{0,30}", name or "") and url.strip() and key.strip():
+            team[name] = MausBot(url=url.strip(), key=key.strip())
+    return team
+
+
+def bot_names(path: Path | None = None) -> list[str]:
+    """The names of the bots in MausBot on this laptop, read from its bots list (names only, read-only), so Spidey
+    knows "ask Coach…" means a bot even before that bot's Bot API is turned on. Empty if it can't be read."""
+    path = path or Path.home() / ".openmausbot" / "bots.json"
+    try:
+        items = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [b["name"] for b in items if isinstance(b, dict) and isinstance(b.get("name"), str)
+            and re.fullmatch(r"[A-Za-z][\w -]{0,30}", b["name"])] if isinstance(items, list) else []

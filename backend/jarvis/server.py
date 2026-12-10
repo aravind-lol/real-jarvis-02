@@ -33,7 +33,7 @@ from .config import DATA_DIR, ROOT, Settings, api_token
 from .conversation import speakable
 from .engine import Engine
 from .livecall import LiveCall, gemini_key, live_token
-from .mausbot import MausBot
+from .mausbot import MausBot, bot_names, team_from_env
 from .mausbot_app import MausBotApp
 from .telephony.manager import TelephonyManager
 from .tools import Reminders, ToolBox, ToolResult
@@ -133,6 +133,11 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
                                    on_change=_mausbot_changed)
         if isinstance(S.brain, MausBot):
             S.brain.wake = S.mausbot_app.ensure      # MausBot closed mid-session: the next request starts it again
+        S.engine.show_brain = S.engine.conversation.show_brain = S.mausbot_app.show   # approvals: up comes its window
+        S.engine.team = S.engine.conversation.team = team_from_env()     # the other bots Spidey coordinates
+        S.engine.team_names = S.engine.conversation.team_names = bot_names()
+        for member in S.engine.team.values():
+            member.wake = S.mausbot_app.ensure
         S.engine.thread_save = _save_thread
         S.engine.conversation.on_thread = _save_thread
         S.engine.conversation.thread = _load_thread()
@@ -304,6 +309,15 @@ async def status():
             "smart_turn": S.engine.turn_model is not None,
             "models": {"stt": S.settings.get("stt_model"),
             "tts": S.settings.get("tts_voice")}}
+
+
+@app.get("/api/jobs", dependencies=[Depends(auth)])
+async def jobs():
+    """Every open job across the bots Spidey coordinates (the same list the "jobs" event carries), and the team."""
+    conv, now = S.engine.conversation, time.monotonic()
+    return {"jobs": [{"bot": j.get("bot") or "Jarvis", "topic": j["topic"].strip("“”"), "state": j["state"],
+                      "seconds": int(now - j["since"])} for j in conv.jobs.values()],
+            "team": {"connected": ["Jarvis", *conv.team], "known": conv.team_names}}
 
 
 @app.get("/api/overlay", dependencies=[Depends(auth)])

@@ -131,6 +131,19 @@ class MausBotApp:
             self._sleep(1.0)
         return self._set("failed", f"MausBot didn't open {host}:{port} within {READY_WAIT_S}s; open it to see what's wrong")
 
+    def show(self) -> bool:
+        """Bring the MausBot window to the front: launching the app again only focuses the running one (its
+        single-instance lock), so this never makes a second copy."""
+        if self.exe is None:
+            return False
+        try:
+            self._launch([str(self.exe)])
+        except OSError as exc:
+            self._log(f"couldn't show MausBot: {exc}")
+            return False
+        self._log("showed the MausBot window (an approval was waiting)")
+        return True
+
     def start_background(self, reason: str = "start") -> threading.Thread:
         t = threading.Thread(target=self.ensure, args=(reason,), daemon=True, name="mausbot-app")
         t.start()

@@ -131,8 +131,96 @@ def test_a_long_job_is_followed_and_said_when_done(settings):
         first = " ".join([s async for s in conv.reply("research the best budget laptops")])
         await asyncio.gather(*conv._learning)
         return first
-    assert run(go()) == SAY_BRAIN["working"]
-    assert said == ["Here are the three best laptops."]
+    first = run(go())
+    assert "come back to you" in first or "as soon as I have it" in first
+    assert "MausBot" not in first
+    assert said == ["Here are the three best laptops."]          # quick: just the answer
+
+
+def _stuck(settings, follow_states=()):
+    """A conversation whose MausBot thread t-1 is waiting for an OK (the 'hermes agent' case)."""
+    states = list(follow_states)
+
+    class Brain(FakeBrain):
+        async def follow(self, thread):
+            return states.pop(0) if states else Reply(state="needs_approval", thread=thread)
+    brain = Brain([Reply(state="needs_approval", thread="t-1")])
+    conv = _conv(settings, brain)
+    return conv, brain
+
+
+def test_a_thread_waiting_for_approval_never_blocks_the_next_request(settings):
+    async def go():
+        conv, brain = _stuck(settings)
+        first = await _collect(conv, "can you tell me about hermes agent")
+        brain.replies = [Reply(text="Hello, sir.", thread="t-2")]
+        second = await _collect(conv, "how are you doing today")
+        for t in list(conv._learning):
+            t.cancel()
+        return first, second, brain.threads, conv.thread
+    first, second, threads, now = run(go())
+    assert "your OK" in first and "“hermes agent”" in first
+    assert second.startswith("Hello, sir.") and "still waiting for your OK" in second
+    assert threads[1] is None and now == "t-2"            # the new request went to a fresh thread
+
+
+def test_what_are_you_working_on_gets_the_truth(settings):
+    async def go():
+        conv, brain = _stuck(settings)
+        await _collect(conv, "can you tell me about hermes agent")
+        answer = await _collect(conv, "on what it is working")
+        for t in list(conv._learning):
+            t.cancel()
+        return answer, brain.calls
+    answer, calls = run(go())
+    assert "“hermes agent”" in answer and "waiting for your OK" in answer
+    assert calls == ["can you tell me about hermes agent"]   # answered here, not sent to MausBot
+
+
+def test_ok_to_a_waiting_approval_brings_up_the_mausbot_window(settings):
+    shown = []
+
+    async def go():
+        conv, brain = _stuck(settings)
+        conv.show_brain = lambda: shown.append(1)
+        await _collect(conv, "can you tell me about hermes agent")
+        answer = await _collect(conv, "ok")
+        for t in list(conv._learning):
+            t.cancel()
+        return answer, brain.calls
+    answer, calls = run(go())
+    assert shown == [1] and "Approve “hermes agent” there" in answer and calls == ["can you tell me about hermes agent"]
+
+
+def test_an_approved_job_is_followed_to_its_answer(settings, monkeypatch):
+    said = []
+
+    async def no_wait(_):
+        return None
+    monkeypatch.setattr("jarvis.conversation.asyncio.sleep", no_wait)
+
+    async def go():
+        conv, _ = _stuck(settings, [Reply(state="needs_approval", thread="t-1"), Reply(state="working", thread="t-1"),
+                                    Reply(text="Hermes is an agent framework.", thread="t-1")])
+        conv.say_later = said.append
+        await _collect(conv, "can you tell me about hermes agent")
+        await asyncio.gather(*conv._learning)
+        return conv.jobs
+    assert run(go()) == {}
+    assert said == ["Hermes is an agent framework."]          # approval was already said once
+
+
+def test_voice_mode_fills_a_slow_answer_with_a_short_line(settings, monkeypatch):
+    monkeypatch.setattr("jarvis.conversation.QUICK_S", 0.01)
+    settings.update({"io_mode": "voice"})
+
+    class Slow(FakeBrain):
+        async def ask(self, text, thread=None, spoken=False):
+            await asyncio.sleep(0.05)
+            return await super().ask(text, thread, spoken)
+    out = run(_collect(_conv(settings, Slow(["Fine, thanks."])), "how are you doing today"))
+    first, rest = out.split(" ", 1)[0], out
+    assert rest.endswith("Fine, thanks.") and not rest.startswith("Fine")
 
 
 def test_why_there_is_no_answer_is_said(settings):
@@ -205,3 +293,83 @@ def test_a_recently_used_thread_is_not_woken_again(settings):
         await asyncio.sleep(0.05)
     run(go())
     assert len(brain.calls) == 1
+
+
+def test_a_thread_still_busy_from_before_is_gone_round(settings):
+    """After a restart Spidey may reuse a thread that's still waiting for an OK: MausBot says 'busy' at once."""
+    async def go():
+        brain = FakeBrain([Reply(state="needs_approval", thread="old"), Reply(text="Hello, sir.", thread="new")])
+        conv = _conv(settings, brain)
+        conv.thread = "old"
+        out = await _collect(conv, "hi there")
+        for t in list(conv._learning):
+            t.cancel()
+        return out, brain.threads, conv.thread, set(conv.jobs)
+    out, threads, now, jobs = run(go())
+    assert out == "Hello, sir." and threads == ["old", None] and now == "new" and jobs == {"old"}
+
+
+# ---------------------------------------------------------------- Spidey coordinating the other bots
+def test_team_comes_from_env_and_names_from_mausbots_list(tmp_path):
+    from jarvis.mausbot import bot_names, team_from_env
+    team = team_from_env({"MAUSBOT_TEAM": "Coach=http://127.0.0.1:8800/a|bak_k1;bad name!=x|y;Relay=http://h/b|bak_k2"})
+    assert list(team) == ["Coach", "Relay"] and team["Relay"].url == "http://h/b" and team["Coach"].key == "bak_k1"
+    f = tmp_path / "bots.json"
+    f.write_text(json.dumps([{"name": "Coach"}, {"name": "Jarvis"}, {"id": 3}, {"name": "<script>"}]), encoding="utf-8")
+    assert bot_names(f) == ["Coach", "Jarvis"] and bot_names(tmp_path / "missing.json") == []
+
+
+def _team_conv(settings, members, names=("Coach", "Relay", "Jarvis")):
+    conv = _conv(settings, FakeBrain(["Jarvis here."]))
+    conv.team, conv.team_names = members, list(names)
+    events = []
+    conv.notify = events.append
+    return conv, events
+
+
+def test_ask_a_bot_by_name_goes_to_that_bot(settings):
+    coach = FakeBrain(["Acme brief is ready: three likely questions."])
+    conv, _ = _team_conv(settings, {"Coach": coach})
+    assert say(conv, "ask Coach to prep me for the Acme interview") == "Coach says: Acme brief is ready: three likely questions."
+    assert coach.calls == ["prep me for the Acme interview"] and conv.brain.calls == []
+    assert say(conv, "Coach, what about Globex?") .startswith("Coach says:") and coach.calls[-1] == "what about Globex?"
+
+
+def test_a_bot_not_connected_yet_is_handled_by_jarvis_and_said_so(settings):
+    conv, _ = _team_conv(settings, {})
+    out = say(conv, "tell Relay to check new replies")
+    assert out.startswith("Relay isn't connected to me yet, sir, so I took it myself.") and "Jarvis here." in out
+    assert "check new replies" in conv.brain.calls[0] and "Relay" in conv.brain.calls[0]
+
+
+def test_team_status_and_live_job_updates(settings, monkeypatch):
+    said = []
+
+    async def no_wait(_):
+        return None
+    monkeypatch.setattr("jarvis.conversation.asyncio.sleep", no_wait)
+
+    gate = asyncio.Event()
+
+    class Slow(FakeBrain):
+        async def follow(self, thread):
+            await gate.wait()                         # still working until the test has looked at the status
+            return Reply(text="Two new replies, one needs an answer.", thread=thread)
+
+    async def go():
+        relay = Slow([Reply(state="working", thread="r-1")])
+        conv, events = _team_conv(settings, {"Relay": relay})
+        conv.say_later = said.append
+        first = await _collect(conv, "ask Relay to check new replies")
+        status = conv._jobs_status()
+        gate.set()
+        await asyncio.gather(*conv._learning)
+        idle = await _collect(conv, "what's the team working on")
+        return first, status, idle, events
+    first, status, idle, events = run(go())
+    assert first == "I've handed that to Relay, sir. I'll tell you when it's done."
+    assert status.startswith("Relay is on “new replies”") and "still in progress" in status
+    assert said == ["Relay is done with “new replies”, sir. Two new replies, one needs an answer."]
+    assert idle.startswith("Nothing's running right now, sir.") and "Jarvis, Relay" in idle
+    assert events[0]["jobs"] == [{"bot": "Relay", "topic": "new replies", "state": "working", "seconds": 0}]
+    assert events[-1]["jobs"] == []

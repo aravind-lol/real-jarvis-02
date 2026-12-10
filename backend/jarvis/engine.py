@@ -120,6 +120,9 @@ class Engine:
         self.live_call = None          # set by the server: async (on: bool) -> what to say (livecall.py)
         self.thread_save = None        # set by the server: remembers the MausBot thread across restarts
         self.say_hook = None           # set by the server during a live call: takes unprompted lines instead of the speaker
+        self.show_brain = None         # set by the server: brings the MausBot window to the front (for approvals)
+        self.team: dict = {}           # set by the server: other MausBot bots Spidey hands work to, by name
+        self.team_names: list[str] = []
         self.conversation = Conversation(settings, brain, tools, "local")
         self.conversation.notify = self.emit
         self.conversation.say_later = self.say_now     # MausBot's answers that come after the turn
@@ -735,6 +738,8 @@ class Engine:
             self.thread_save(None)
         self.conversation.notify = self.emit
         self.conversation.say_later = self.say_now
+        self.conversation.show_brain = self.show_brain
+        self.conversation.team, self.conversation.team_names = self.team, self.team_names
         self.conversation.live_call = self._live_call
         self.emit({"type": "conversation", "id": self.conversation.id})
 
