@@ -27,8 +27,11 @@ SPOKEN_BASE = ("[Said aloud to you through Spidey, your voice on this laptop. Re
 SPOKEN_ENGLISH = " Reply in English only, whatever language the words seem to be in: they are English, possibly misheard."
 
 
+STYLE = ""               # the manner of the line (persona.brain_hint), set from the settings by server.py
+
+
 def spoken_note() -> str:
-    return SPOKEN_BASE + (SPOKEN_ENGLISH if ENGLISH_ONLY else "") + "]"
+    return SPOKEN_BASE + (SPOKEN_ENGLISH if ENGLISH_ONLY else "") + STYLE + "]"
 
 
 @dataclass

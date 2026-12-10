@@ -23,11 +23,13 @@ from .conversation import speakable
 
 LIVE_MODEL = "gemini-3.8-live"
 LIVE_VOICE = "Charon"
+VOICE = LIVE_VOICE                # the live_voice setting
 UPDATE_PREFIX = "[Spidey]"
 DELEGATION_SETTLE_S = 0.7      # the words of a request may still be arriving when the voice delegates it
 GOODBYE_S = 4.0
 STATUS_EVERY_S = 30.0
-IDLE_MINUTES = 5
+IDLE_MINUTES = 5                # the call_idle_minutes setting
+PERSONA: list[str] = []         # the personality lines (persona.voice_lines), set from the settings by server.py
 ENGLISH_ONLY = True               # set from the english_only setting at start-up (server.py)
 DEBUG_WORDS = bool(os.environ.get("SPIDEY_CALL_DEBUG"))   # test runs only: the timing log also holds what the voice said
 RELAY_POLL_S = 15.0
@@ -64,7 +66,8 @@ def spoken_hang_up(text: str) -> bool:
 def live_rules(name: str = "Spidey") -> str:
     """What the voice is told: MausBot's liveInstructions and fishInstructions, for Spidey."""
     return "\n".join([
-        f"You are {name}, an AI agent that runs on the user's own Windows laptop: a sharp, warm friend, relaxed and a bit witty.",
+        f"You are {name}, an AI agent that runs on the user's own Windows laptop.",
+        *(PERSONA or ["Personality: a sharp, warm friend, relaxed and a bit witty."]),
         f"To the user you are one assistant, {name}, and you speak in the first person. Your work — looking things up, "
         "using the laptop's apps, your tools, files and memory, researching, deciding, and answering anything that needs facts "
         "this conversation does not hold — happens when you delegate. Delegating is how you think and act; it is not someone else.",
@@ -72,8 +75,8 @@ def live_rules(name: str = "Spidey") -> str:
         'only a voice. Say "I" about the work.',
         "Never ask the user whether you may look something up or check something. When it needs checking, delegate at once and "
         "say briefly that you are checking.",
-        "Speak warmly and naturally, at an unhurried pace. Keep replies short: one or two sentences unless the user asks for "
-        "more.",
+        "Speak naturally, at an unhurried pace." + ("" if PERSONA else " Keep replies short: one or two sentences unless the "
+                                                                          "user asks for more."),
         *(["Language: speak English only, always, from your first word to your last. The user speaks English: if some audio "
            "sounds like another language, it is background noise or a mishearing, so take it as unclear English and ask them "
            "to say it again in English. Never answer in, switch to, or mix in another language, even if asked."]
@@ -117,13 +120,13 @@ def live_name() -> str:
     return name if re.fullmatch(r"[A-Za-z][\w -]{0,30}", name) else "Spidey"
 
 
-def live_setup(model: str = LIVE_MODEL, voice: str = LIVE_VOICE) -> dict:
+def live_setup(model: str = LIVE_MODEL, voice: str | None = None) -> dict:
     """The session Gemini is locked to, whatever the page sends (BidiGenerateContentSetup)."""
     return {
         "model": f"models/{model}",
         "generationConfig": {"responseModalities": ["AUDIO"],
                              "speechConfig": {**({"languageCode": "en-US"} if ENGLISH_ONLY else {}),
-                                              "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
+                                              "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice or VOICE}}}},
         "systemInstruction": {"parts": [{"text": live_rules(live_name())}]},
         "tools": [{"functionDeclarations": [{
             "name": "delegate",

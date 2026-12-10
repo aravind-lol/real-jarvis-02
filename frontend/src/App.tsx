@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, connect, CallInfo, EngineState, Latency, Settings, TelephonyStatus } from "./api";
 import JarvisPanel from "./Jarvis";
+import PersonaPanel from "./Persona";
 
 interface Line { role: "user" | "assistant" | "heard" | "ignored" | "system"; text: string; meta?: string }
 
@@ -23,8 +24,8 @@ export default function App() {
   const [brainReady, setBrainReady] = useState(false);
   const [brainApp, setBrainApp] = useState("");
   const [error, setError] = useState("");
-  type Tab = "jarvis" | "voice" | "calls" | "history" | "settings";
-  const [tab, setTabState] = useState<Tab>(() => (["jarvis", "voice", "calls", "history", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "jarvis") as Tab);
+  type Tab = "jarvis" | "persona" | "voice" | "calls" | "history" | "settings";
+  const [tab, setTabState] = useState<Tab>(() => (["jarvis", "persona", "voice", "calls", "history", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "jarvis") as Tab);
   const setTab = (t: Tab) => { setTabState(t); history.replaceState(null, "", `#${t}`); };
 
   const push = useCallback((l: Line) => setLines((prev) => [...prev.slice(-200), l]), []);
@@ -101,14 +102,15 @@ export default function App() {
       {error && <div className="error" onClick={() => setError("")}>{error}</div>}
 
       <nav>
-        {(["jarvis", "voice", "calls", "history", "settings"] as const).map((t) => (
+        {(["jarvis", "persona", "voice", "calls", "history", "settings"] as const).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {{ jarvis: "Jarvis", voice: "Spidey voice", calls: "Phone", history: "History", settings: "Settings" }[t]}
+            {{ jarvis: "Jarvis", persona: "Personality", voice: "Spidey voice", calls: "Phone", history: "History", settings: "Settings" }[t]}
           </button>
         ))}
       </nav>
 
       {tab === "jarvis" && <JarvisPanel brainApp={brainApp} brainReady={brainReady} />}
+      {tab === "persona" && settings && <PersonaPanel settings={settings} update={update} />}
       {tab === "voice" && settings && (
         <VoicePanel state={state} listening={listening} level={level} lines={lines} settings={settings}
           latency={latency} median={median} confirmPrompt={confirmPrompt} choices={choices} update={update} push={push}

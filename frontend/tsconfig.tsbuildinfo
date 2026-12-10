@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/jarvis.tsx","./src/api.ts","./src/main.tsx"],"version":"5.6.3"}
+{"root":["./src/app.tsx","./src/jarvis.tsx","./src/persona.tsx","./src/api.ts","./src/main.tsx"],"version":"5.6.3"}

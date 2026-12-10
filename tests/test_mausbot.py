@@ -604,3 +604,29 @@ def test_english_only_by_default_and_the_bot_follows_the_call():
     assert call.state() == "speaking"
     call.voice_speaking, call.jobs, call.muted = False, 0, True
     assert call.state() == "idle"
+
+
+def test_personality_presets_shape_the_voice_and_the_brain(monkeypatch):
+    from jarvis import config, livecall, mausbot, persona
+    d = config.SHIPPED_DEFAULTS
+    assert d["persona"] == "butler" and d["live_voice"] == "Charon" and d["reply_length"] == "short"
+    s = {"persona": "butler"}
+    assert any("butler" in x for x in persona.voice_lines(s)) and any('"sir"' in x for x in persona.voice_lines(s))
+    s = {"persona": "chief", "reply_length": "detailed", "address_as": "boss", "persona_notes": "Call my\nmum Maya.\x00"}
+    lines = persona.voice_lines(s)
+    assert any("chief of staff" in x for x in lines) and any('"boss"' in x for x in lines)
+    assert any("fuller answers" in x for x in lines) and any("Call my mum Maya." in x for x in lines)
+    assert "\n" not in "".join(l for l in lines if "own notes" in l).split("notes on how")[1]
+    assert persona.address({"persona": "friend"}) == "" and persona.address({"address_as": "x1"}) == "sir"   # junk falls back
+    assert persona.voice_name({"live_voice": "Nope"}) == "Charon" and persona.voice_name({"persona": "spark"}) == "Zephyr"
+    # what the voice is told and which voice it uses
+    monkeypatch.setattr(livecall, "PERSONA", persona.voice_lines(s))
+    monkeypatch.setattr(livecall, "VOICE", "Puck")
+    setup = livecall.live_setup()
+    text = setup["systemInstruction"]["parts"][0]["text"]
+    assert "chief of staff" in text and "Keep replies short" not in text
+    assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
+    monkeypatch.setattr(mausbot, "STYLE", persona.brain_hint(s))
+    assert "brisk and precise" in mausbot.spoken_note() and mausbot.spoken_note().endswith("]")
+    assert set(persona.catalogue()) == {"personas", "voices", "lengths"}
+

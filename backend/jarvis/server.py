@@ -202,8 +202,7 @@ async def lifespan(app: FastAPI):
     if not getattr(S, "engine", None):
         build(Settings())
     S.loop = asyncio.get_running_loop()
-    from . import livecall as _livecall, mausbot as _mausbot
-    _livecall.ENGLISH_ONLY = _mausbot.ENGLISH_ONLY = S.settings.get("english_only") is not False   # English only by default
+    _apply_call_settings()
     await S.engine.start()
     await S.tel.start()
     S.hotkey = S.kill_switch = None
@@ -434,8 +433,10 @@ async def list_apps(refresh: bool = False):
 _RANGES = {"smart_turn_max_ms": (500, 6000), "followup_s": (0, 600), "followup_min_confidence": (0, 1), "echo_coupling": (0, 5), "echo_margin": (1, 20),
            "noise_floor": (0, 0.5), "vad_threshold": (0.05, 0.99), "silence_ms": (150, 5000), "hold_ms": (0, 5000),
            "max_utterance_s": (2, 120), "speaking_rate": (0.5, 2.0),
-           "edge_debug_port": (0, 65535)}
-_CHOICES = {"io_mode": {"chat", "voice"},
+           "edge_debug_port": (0, 65535), "call_idle_minutes": (1, 60)}
+_CHOICES = {"io_mode": {"chat", "voice"}, "live_via": {"spidey", "mausbot"},
+            "persona": {"butler", "friend", "chief", "spark"}, "reply_length": {"short", "normal", "detailed"},
+            "live_voice": {"Charon", "Puck", "Kore", "Aoede", "Fenrir", "Leda", "Orus", "Zephyr"},
             "app_access": {"list", "any"},
             "mode": {"push_to_talk", "hands_free"}, "activation": {"wake_word", "voice"},
             "cloud_tts_voice": {"troy", "austin", "daniel", "autumn", "diana", "hannah"},
@@ -589,6 +590,10 @@ def _validate_settings(ch: dict) -> None:
             bad(f"{key} must be a list of up to 10 folders")
         elif key == "notes_dir" and not (isinstance(v, str) and 3 <= len(v) <= 260 and re.match(r"^[A-Za-z]:\\", v)):
             bad("notes_dir must be a full folder path like C:\\Users\\you\\Documents\\Spidey Notes")
+        elif key == "persona_notes" and not (isinstance(v, str) and len(v) <= 400):
+            bad("persona_notes must be text (up to 400 characters)")
+        elif key == "address_as" and not (isinstance(v, str) and (v == "" or re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,23}", v))):
+            bad("address_as must be a short name or title (letters, up to 24 characters), or empty")
         elif key == "user_name" and not (isinstance(v, str) and len(v) <= 60):
             bad("user_name must be text (up to 60 characters)")
         elif key == "name_hints" and not (isinstance(v, list) and len(v) <= 60 and
@@ -682,6 +687,8 @@ async def patch_settings(body: SettingsIn):
     tel = ch.get("telephony", {})
     if "sip_lan_enabled" in tel:
         await (S.tel.enable_sip_lan() if tel["sip_lan_enabled"] else S.tel.disable_sip_lan())
+    if {"persona", "persona_notes", "address_as", "reply_length", "live_voice", "call_idle_minutes", "english_only"} & set(ch):
+        _apply_call_settings()                              # the next call and the next request use them
     S.engine.emit({"type": "settings", "settings": new})
     if pending:
         from fastapi.responses import JSONResponse
@@ -693,6 +700,13 @@ async def patch_settings(body: SettingsIn):
 @app.get("/api/devices", dependencies=[Depends(auth)])
 async def devices():
     return list_devices()
+
+
+@app.get("/api/persona", dependencies=[Depends(auth)])
+async def persona_catalogue():
+    """The personalities and call voices the dashboard offers."""
+    from .persona import catalogue
+    return catalogue()
 
 
 @app.get("/api/voices", dependencies=[Depends(auth)])
@@ -1116,6 +1130,16 @@ async def _call_mute(action: str) -> None:
         return
     S.mb_muted = bool(out.get("muted"))
     S.engine.emit({"type": "live", "on": S.mb_call_on, "muted": S.mb_muted})
+
+
+def _apply_call_settings() -> None:
+    """The personality, voice, language and idle limit from the settings, for the next call and the next request."""
+    from . import livecall as lc, mausbot as mb, persona
+    lc.ENGLISH_ONLY = mb.ENGLISH_ONLY = S.settings.get("english_only") is not False   # English only by default
+    lc.PERSONA = persona.voice_lines(S.settings)
+    lc.VOICE = persona.voice_name(S.settings)
+    lc.IDLE_MINUTES = max(1, int(S.settings.get("call_idle_minutes") or 5))
+    mb.STYLE = persona.brain_hint(S.settings)
 
 
 def _call_any_on() -> bool:

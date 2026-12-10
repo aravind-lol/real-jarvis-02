@@ -123,3 +123,16 @@ def test_websocket_rejects_foreign_origin(client):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws", headers={"origin": "http://evil.example"}) as ws:
             ws.receive_json()
+
+
+def test_personality_settings_are_checked(client):
+    S = server.S
+    def patch(changes): return client.patch("/api/settings", json={"changes": changes})
+    assert patch({"persona": "spark", "reply_length": "normal", "live_voice": "Kore", "address_as": "boss",
+                  "persona_notes": "Be brief.", "call_idle_minutes": 10, "live_via": "mausbot"}).status_code == 200
+    assert S.settings.get("persona") == "spark"
+    for bad in ({"persona": "pirate"}, {"reply_length": "huge"}, {"live_voice": "Nope"}, {"address_as": "<script>"},
+                {"persona_notes": "x" * 401}, {"call_idle_minutes": 0}, {"live_via": "other"}):
+        assert patch(bad).status_code == 400, bad
+    patch({"persona": "butler", "reply_length": "short", "live_voice": "Charon", "address_as": "", "persona_notes": "",
+           "call_idle_minutes": 5, "live_via": "spidey"})

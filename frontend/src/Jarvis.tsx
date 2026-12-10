@@ -92,7 +92,7 @@ export default function JarvisPanel(p: { brainApp: string; brainReady: boolean }
         </div>
         <ul className="jv-keys">
           <li><span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>J</kbd></span>Start or end the call</li>
-          <li><span>hold <kbd>Ctrl</kbd><kbd>A</kbd></span>Talk while held</li>
+          <li><span>hold <kbd>Ctrl</kbd><kbd>Q</kbd></span>Talk while held</li>
           <li><span><kbd>Ctrl</kbd> then <kbd>Win</kbd></span>Mute or unmute</li>
         </ul>
       </section>
