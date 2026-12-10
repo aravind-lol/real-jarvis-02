@@ -434,7 +434,7 @@ _RANGES = {"smart_turn_max_ms": (500, 6000), "followup_s": (0, 600), "followup_m
            "noise_floor": (0, 0.5), "vad_threshold": (0.05, 0.99), "silence_ms": (150, 5000), "hold_ms": (0, 5000),
            "max_utterance_s": (2, 120), "speaking_rate": (0.5, 2.0),
            "edge_debug_port": (0, 65535), "call_idle_minutes": (1, 60)}
-_CHOICES = {"io_mode": {"chat", "voice"}, "live_via": {"spidey", "mausbot"},
+_CHOICES = {"io_mode": {"chat", "voice"}, "live_via": {"spidey", "mausbot"}, "call_talk": {"hold", "open"},
             "persona": {"butler", "friend", "chief", "spark"}, "reply_length": {"short", "normal", "detailed"},
             "live_voice": {"Charon", "Puck", "Kore", "Aoede", "Fenrir", "Leda", "Orus", "Zephyr"},
             "app_access": {"list", "any"},
@@ -687,7 +687,7 @@ async def patch_settings(body: SettingsIn):
     tel = ch.get("telephony", {})
     if "sip_lan_enabled" in tel:
         await (S.tel.enable_sip_lan() if tel["sip_lan_enabled"] else S.tel.disable_sip_lan())
-    if {"persona", "persona_notes", "address_as", "reply_length", "live_voice", "call_idle_minutes", "english_only"} & set(ch):
+    if {"persona", "persona_notes", "address_as", "reply_length", "live_voice", "call_idle_minutes", "english_only", "call_talk"} & set(ch):
         _apply_call_settings()                              # the next call and the next request use them
     S.engine.emit({"type": "settings", "settings": new})
     if pending:
@@ -1138,6 +1138,7 @@ def _apply_call_settings() -> None:
     lc.ENGLISH_ONLY = mb.ENGLISH_ONLY = S.settings.get("english_only") is not False   # English only by default
     lc.PERSONA = persona.voice_lines(S.settings)
     lc.VOICE = persona.voice_name(S.settings)
+    lc.TALK_HOLD = S.settings.get("call_talk") != "open"   # hold Ctrl+Q to talk by default
     lc.IDLE_MINUTES = max(1, int(S.settings.get("call_idle_minutes") or 5))
     mb.STYLE = persona.brain_hint(S.settings)
 
@@ -1320,7 +1321,8 @@ def _on_live_voice(speaking: bool) -> None:
 
 
 async def _mint_token(call: LiveCall) -> dict:
-    token = {**await live_token(gemini_key()), "session": call.id}
+    from . import livecall as lc
+    token = {**await live_token(gemini_key()), "session": call.id, "talk": "hold" if lc.TALK_HOLD else "open"}
     call.mark("token received from Google")
     return token
 

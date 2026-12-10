@@ -30,6 +30,7 @@ GOODBYE_S = 4.0
 STATUS_EVERY_S = 30.0
 IDLE_MINUTES = 5                # the call_idle_minutes setting
 PERSONA: list[str] = []         # the personality lines (persona.voice_lines), set from the settings by server.py
+TALK_HOLD = False                 # the call_talk setting: the voice listens only while the talk key is held (set at start-up, server.py)
 ENGLISH_ONLY = True               # set from the english_only setting at start-up (server.py)
 DEBUG_WORDS = bool(os.environ.get("SPIDEY_CALL_DEBUG"))   # test runs only: the timing log also holds what the voice said
 RELAY_POLL_S = 15.0
@@ -137,6 +138,7 @@ def live_setup(model: str = LIVE_MODEL, voice: str | None = None) -> dict:
                            "required": ["request"]},
             "behavior": "NON_BLOCKING",
         }]}],
+        **({"realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}}} if TALK_HOLD else {}),   # turns end when the key is let go
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
         "contextWindowCompression": {"slidingWindow": {}},   # audio-only sessions stop at 15 minutes without it
@@ -220,6 +222,8 @@ class LiveCall:
     should know or say queues for the window's poll(). `handle(text)` does a request the way a typed message is done
     (Spidey's rules first, then the brain) and returns the reply."""
 
+    released_at = 0.0      # when the talk key was last let go (hold-to-talk); 0 when not waiting for an answer
+
     def __init__(self, handle: Callable[[str], Awaitable[str]], on_end: Callable[[], None]):
         self.id = secrets.token_hex(16)          # only the window given it may report on this call
         self.handle, self.on_end = handle, on_end
@@ -236,7 +240,8 @@ class LiveCall:
         self.work_started = self.last_status = self.last_activity = time.monotonic()
         self.tasks: set = set()
         self.token_task: asyncio.Task | None = None   # the first token, minted at call start (server.py)
-        self.muted = False
+        self.muted = TALK_HOLD                        # hold-to-talk: the mic is shut until the key goes down
+        self.released_at = 0.0                        # when the talk key was let go (the voice is about to answer)
         self.voice_speaking = False                   # the voice is talking right now (the bot lip-syncs to it)
         self.on_caption: Callable[[str, str], None] | None = None   # (who, text): shown over Spidey as the call goes
         self.on_voice: Callable[[bool], None] | None = None         # the voice started / stopped speaking
@@ -273,6 +278,7 @@ class LiveCall:
         if self.closed or muted == self.muted:
             return
         self.muted = muted
+        self.released_at = time.monotonic() if muted and TALK_HOLD else 0.0
         self.queue.append({"type": "mute", "on": muted})
         self.wake.set()
         self._voice(self.voice_speaking)          # the bot's state follows (idle while muted)
@@ -348,8 +354,8 @@ class LiveCall:
             return "idle"
         if self.voice_speaking:
             return "speaking"
-        if self.jobs:
-            return "thinking"
+        if self.jobs or (self.released_at and time.monotonic() - self.released_at < 6):
+            return "thinking"          # working, or the key was just let go and the answer is on its way
         return "idle" if self.muted else "listening"
 
     def _voice(self, speaking: bool) -> None:

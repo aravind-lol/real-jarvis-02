@@ -54,7 +54,7 @@ var JSONH={'Content-Type':'application/json','x-jarvis-token':new URLSearchParam
 var on=false,waitOff=false,gen=0,ws=null,ready=false,sess=null,handle=null,epoch=0,retries=0,first='',joined=false,startedAt=0;
 var micCtx=null,outCtx=null,analyser=null,stream=null,node=null,playing=new Set(),nextAt=0;
 var pcm=new Int16Array(1600),filled=0,scope=new Uint8Array(256);
-var connecting=true,level=0,muted=false,working=false;
+var connecting=true,level=0,muted=false,working=false,talkHold=false;   // talkHold: the voice listens only while the talk key is held
 var heard='',heardAt=0,shownHeard='',heardThisTurn=false,said='',saidDone=false,speaking=false,spokeAt=0,turnDone=true;
 var heldCalls=[],heldQuiet=null,heldLimit=null,cancelled=new Set(),waiting={};
 var callsAfterHandle=new Set(),unknownCalls=new Set();  // tool calls a session resumed with an older handle has never seen
@@ -67,9 +67,22 @@ window.callView=function(){
           muted:muted,level:speaking?level:0,caption:(speaking?said:heard||shownHeard).slice(-160)};
 };
 window.callMute=function(m){
+  m=!!m;
+  if(talkHold){  // hold to talk: down cuts the voice off and starts the turn, up ends it so the voice answers
+    if(!m&&muted){
+      turnDone=true;hush();playbackIdle();filled=0;   // pressing while Jarvis speaks interrupts it
+      send({realtimeInput:{activityStart:{}}});
+      relay({type:'note',what:'talk key down'});
+    }else if(m&&!muted){
+      if(filled){var part=pcm.slice(0,filled);filled=0;send({realtimeInput:{audio:{mimeType:'audio/pcm;rate=16000',data:b64(part.buffer)}}})}
+      send({realtimeInput:{activityEnd:{}}});
+      relay({type:'note',what:'talk key up: answer expected'});
+    }
+    muted=m;return;
+  }
   if(m&&!muted)send({realtimeInput:{audioStreamEnd:true}});
   if(!m&&muted)filled=0;  // audio captured while muted that has not made a whole chunk is never sent
-  muted=!!m;
+  muted=m;
 };
 window.callHangUp=function(){if(!on)return;post('/live/end').catch(function(){});ended()};
 window.callStart=function(){start('')};
@@ -108,6 +121,7 @@ async function connect(fresh){
     var r=await post('/live/token');
     if(!r.ok)throw new Error('token '+r.status);
     sess=await r.json();handle=null;epoch++;callsAfterHandle.clear();
+    talkHold=sess.talk==='hold';if(talkHold)muted=true;   // hold-to-talk calls start with the microphone shut
   }
   if(g!==gen)return;
   var s=new WebSocket(sess.ws_url+'?access_token='+encodeURIComponent(sess.token)),up=false;

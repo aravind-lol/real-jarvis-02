@@ -43,6 +43,7 @@ DEFAULTS: dict = {
     "live_voice": "Charon",              # the call's Gemini voice (persona.VOICES)
     "call_idle_minutes": 5,              # an unused call hangs up after this many minutes
     "english_only": True,                # the call's voice and the brain speak and answer in English only (False: any language)
+    "call_talk": "hold",                 # "hold": the call listens only while Ctrl+Q is held and the voice answers when it is let go; "open": hands-free
     "call_keys": True,                   # hold Ctrl+Q to talk on a call (muted when let go); Ctrl+Windows mutes / unmutes
     "mode": "push_to_talk",              # push_to_talk | hands_free
     "listen_hotkey": "ctrl+alt+j",       # works in any window: press, speak, JARVIS answers (no wake word)

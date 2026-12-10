@@ -606,6 +606,30 @@ def test_english_only_by_default_and_the_bot_follows_the_call():
     assert call.state() == "idle"
 
 
+def test_hold_to_talk_is_the_default_and_the_call_follows_the_key(monkeypatch):
+    import asyncio
+    from jarvis import config, livecall
+    assert config.SHIPPED_DEFAULTS["call_talk"] == "hold"
+    # hold: Gemini's own voice detection is off, so a turn is exactly "key down ... key up"
+    monkeypatch.setattr(livecall, "TALK_HOLD", True)
+    cfg = livecall.live_setup()["realtimeInputConfig"]["automaticActivityDetection"]
+    assert cfg == {"disabled": True}
+    assert "realtimeInputConfig.automaticActivityDetection" in livecall.field_mask(livecall.live_setup())
+    async def go():
+        call = livecall.LiveCall(lambda t: asyncio.sleep(0, result=""), lambda: None)
+        assert call.muted is True and call.state() == "idle"          # the call opens listening to nobody
+        call.set_muted(False)                                         # key down
+        assert call.state() == "listening" and call.queue[-1] == {"type": "mute", "on": False}
+        call.set_muted(True)                                          # key up: the answer is on its way
+        assert call.state() == "thinking" and call.queue[-1] == {"type": "mute", "on": True}
+        call.voice_speaking = True
+        assert call.state() == "speaking"
+        call.close()
+    asyncio.run(go())
+    monkeypatch.setattr(livecall, "TALK_HOLD", False)                  # open mic: the old hands-free call
+    assert "realtimeInputConfig" not in livecall.live_setup()
+
+
 def test_personality_presets_shape_the_voice_and_the_brain(monkeypatch):
     from jarvis import config, livecall, mausbot, persona
     d = config.SHIPPED_DEFAULTS
