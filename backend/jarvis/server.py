@@ -943,10 +943,6 @@ async def ws(websocket: WebSocket):
 # ---------------- live calls (livecall.py): Gemini Live talks, the brain does the work ----------------
 CALL_PAGE = Path(__file__).with_name("call.html")
 CALL_PROFILE = "brave-call"
-BRAVE_PATHS = [os.path.expandvars(p) for p in (
-    r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
-    r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe",
-    r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")]
 
 
 THREAD_FILE = DATA_DIR / "mausbot-thread.json"
@@ -1027,6 +1023,7 @@ def _live_end() -> None:
 
 def _open_call_window() -> None:
     """The call in a small Brave app window of its own (its own profile; the page may use the microphone)."""
+    from .browser import BRAVE_PATHS
     brave = next((b for b in BRAVE_PATHS if os.path.exists(b)), None)
     if brave is None:
         S.engine.emit({"type": "error", "message": "Live calls need Brave: install it from brave.com, then start the call again."})

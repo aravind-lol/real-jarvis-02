@@ -29,7 +29,13 @@ BLOCKED_PAGE = """<!doctype html><meta name=viewport content="width=device-width
 <p style="color:#999">JARVIS stopped it within a second of it opening, and nothing was typed or sent to it.
 If you're sure it's safe, add it to <code>site_allowlist</code> in Spidey's settings.</p></div>"""
 
-EDGE_PATHS = [
+BRAVE_PATHS = [os.path.expandvars(p) for p in (
+    r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")]
+# Spidey's own browser is Brave (the person's choice; Edge didn't work for them); Edge only if Brave isn't installed.
+AGENT_BROWSERS = {"brave.exe", "msedge.exe"}
+EDGE_PATHS = BRAVE_PATHS + [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
@@ -425,6 +431,7 @@ class EdgeController:
         # Edge writes the port it picked into <profile>/DevToolsActivePort; JARVIS reads it from there.
         self.fixed_port = int(port or 0)
         self.edge_path = edge_path or next((p for p in EDGE_PATHS if os.path.exists(p)), None)
+        self.exe = os.path.basename(self.edge_path).lower() if self.edge_path else "brave.exe"
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self.account_alert = ""            # set if Edge ever signed itself in (it was closed)
@@ -442,7 +449,7 @@ class EdgeController:
 
     def _http(self, path: str, method: str = "GET", timeout: float = 2.0):
         if not self.port:
-            raise BrowserError("My Edge window isn't running.")
+            raise BrowserError("My browser window isn't running.")
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read()
@@ -501,7 +508,7 @@ class EdgeController:
         if account:
             self.close_browser()
             self.account_alert = account
-            raise BrowserError(f"My Edge window signed itself into {account}, so I closed it to keep your accounts out. "
+            raise BrowserError(f"My browser window signed itself into {account}, so I closed it to keep your accounts out. "
                                f"Tell me and I'll reset it.")
 
     def close_browser(self) -> None:
@@ -510,7 +517,7 @@ class EdgeController:
         try:
             import psutil
             for p in psutil.process_iter(["name", "cmdline"]):
-                if (p.info["name"] or "").lower() == "msedge.exe" and marker in " ".join(p.info["cmdline"] or []).lower():
+                if (p.info["name"] or "").lower() in AGENT_BROWSERS and marker in " ".join(p.info["cmdline"] or []).lower():
                     p.kill()
         except Exception:
             pass
@@ -519,7 +526,7 @@ class EdgeController:
         if self.running():
             return
         if not self.edge_path:
-            raise BrowserError("Microsoft Edge isn't installed.")
+            raise BrowserError("Brave isn't installed (brave.com).")
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self._lock_out_accounts()
         try:
@@ -740,7 +747,7 @@ class EdgeController:
         if not term:
             raise BrowserError("What should I look for?")
         page = self.active_page()
-        why = self.gate.read_allowed(None, {"proc": "msedge.exe", "title": page.get("title") or page.get("url") or "",
+        why = self.gate.read_allowed(None, {"proc": self.exe, "title": page.get("title") or page.get("url") or "",
                                             "address": page.get("url", ""), "own": False, "excluded": False})
         if why:
             raise BrowserError(why)
@@ -785,7 +792,7 @@ class EdgeController:
             self._cdp(page, [("Input.dispatchKeyEvent", {**base, "type": "rawKeyDown"}),
                              ("Input.dispatchKeyEvent", {**{k: v for k, v in base.items() if k != "commands"}, "type": "keyUp"})])
             return norm
-        raise BrowserError("I can't press that one inside my Edge window from the outside. I can do back, forward, refresh, "
+        raise BrowserError("I can't press that one inside my browser window from the outside. I can do back, forward, refresh, "
                            "new tab, close tab, and copy, paste, cut, undo, redo or select all.")
 
     # ---------- CDP ----------
@@ -818,7 +825,7 @@ class EdgeController:
         rules apply here no matter who calls."""
         if ABORT.is_set():
             raise BrowserError("Stopped.")
-        d = self.gate.authorize(Action(kind, None, "msedge.exe", "", label, len(text), key, "user", "", text_class(text)))
+        d = self.gate.authorize(Action(kind, None, self.exe, "", label, len(text), key, "user", "", text_class(text)))
         if d.verdict == "deny":
             raise BrowserError(d.say)
 

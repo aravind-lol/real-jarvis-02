@@ -272,7 +272,7 @@ class MiniTV(EdgeController):
             marker = str(self.profile_dir).lower()
             for p in psutil.process_iter(["name", "cmdline"]):
                 cmd = p.info["cmdline"] or []
-                if (p.info["name"] or "").lower() == "msedge.exe" and marker in " ".join(cmd).lower() \
+                if (p.info["name"] or "").lower() in ("brave.exe", "msedge.exe") and marker in " ".join(cmd).lower() \
                         and not any(a.startswith("--type=") for a in cmd):
                     self._pid = p.pid
                     return p.pid

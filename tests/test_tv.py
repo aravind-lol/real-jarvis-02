@@ -258,7 +258,7 @@ def test_put_this_on_the_tv_uses_jarvis_edge(settings):
     _reply(conv, "put this on the tv")
     assert tv.shown == [("https://www.youtube.com/watch?v=XyZ12345678", False)]
     conv.tools.edge = None
-    assert "nothing open in my Edge" in _reply(conv, "put this on the tv")
+    assert "nothing open in my browser" in _reply(conv, "put this on the tv")
 
 
 def test_tv_honest_when_missing_off_or_failing(settings, youtube):

@@ -93,7 +93,7 @@ def test_switches_itself_off_after_quiet_minutes(conv, tb):
 
 
 def test_types_into_my_edge_when_that_was_used_last(conv, tb):
-    assert "my Edge window" in say(conv, "type")
+    assert "my browser window" in say(conv, "type")
     say(conv, "best phones under 20000")
     assert ("type", "best phones under 20000") in tb.edge_log
 

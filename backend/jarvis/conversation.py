@@ -64,7 +64,7 @@ CANT_DO = [
     (r"\b(?:wi-?fi|bluetooth|airplane mode|night light|battery saver)\b",
      "I can't change settings like that yet. I can change the volume and the screen brightness though.", None),
     (r"^(?:close|quit|exit|kill)\s+(?!(?:this\s+|the\s+)?tab\b)(?:it|that|this|the app|[a-z0-9 ]+)$",
-     "I can't close apps yet. I can close tabs in my Edge window though.", None),
+     "I can't close apps yet. I can close tabs in my browser window though.", None),
     (r"\b(?:weather|forecast|temperature outside|will it rain|is it raining)\b",
      "I can't check live weather myself, but I can look it up on Google. Want me to?", "SEARCH_TEXT"),
     (r"\b(?:latest news|news today|today'?s news|live score|cricket score|stock price|share price|bitcoin price)\b",
@@ -72,17 +72,17 @@ CANT_DO = [
     # Reading someone's messages/mail: JARVIS can't see app contents. Offer to open the app instead.
     (r"\b(?:read|check|see|show)\b.*\b(?:messages?|texts?|chats?|e-?mails?|mails?|inbox|notifications?|dms?)\b"
      r"(?!.*\b(?:page|tab|screen)\b)",
-     "I can't read your {app} messages myself. I can open {app} in my Edge window so you can check. Want me to?", "MSG_APP"),
+     "I can't read your {app} messages myself. I can open {app} in my browser window so you can check. Want me to?", "MSG_APP"),
     (r"^(?:call|ring|dial|phone|video call)\s+(?!it\b|that\b|this\b)(?:my\s+|to\s+)?[a-z]+(?:\s+[a-z]+)?$|"
      r"\b(?:make|place)\s+a\s+(?:phone\s+|video\s+)?call\b",
-     "I can't make phone calls from here. I can open WhatsApp in my Edge window so you can call from there. Want me to?",
+     "I can't make phone calls from here. I can open WhatsApp in my browser window so you can call from there. Want me to?",
      ("open_website", {"url": "whatsapp"})),
     (r"^(?:write|send|compose|draft|reply to)\b.*\b(?:e-?mails?|mails?|gmail)\b",
-     "I can't send emails for you. I can open Gmail in my Edge window so you can write it. Want me to?",
+     "I can't send emails for you. I can open Gmail in my browser window so you can write it. Want me to?",
      ("open_website", {"url": "gmail"})),
     (r"^(?:post|upload|share|tweet)\b.*\b(?:story|stories|post|reel|photo|pic|picture|video|status|tweet)\b|"
      r"^(?:like|comment on|follow)\s+(?:the|this|my|his|her)\b",
-     "I can't post or react on social media for you. I can open {app} in my Edge window so you can. Want me to?", "SOCIAL"),
+     "I can't post or react on social media for you. I can open {app} in my browser window so you can. Want me to?", "SOCIAL"),
     (r"^(?:delete|erase|wipe|format|uninstall|install|rename|move)\b(?!\s+(?:the\s+)?(?:last\s+)?(?:word|letter|text)\b)",
      "I can't delete, format, move or install anything. That's on purpose, so nothing gets lost by accident. "
      "I can open File Explorer so you can do it yourself. Want me to?", ("open_app", {"name": "file explorer"})),
@@ -472,7 +472,7 @@ _FIND_FOLLOWUP = re.compile(r"^(?:(?:go\s+to|show|find)\s+)?(?:the\s+)?(?P<d>nex
                             r"^one\s+more$")
 
 def route_browser(t: str) -> list[tuple[str, dict]] | None:
-    """Commands that act on JARVIS's Edge window (type, click, scroll, video controls, page reading)."""
+    """Commands that act on my browser window (type, click, scroll, video controls, page reading)."""
     sysctl = route_system(t) or route_form(t)
     if sysctl:
         return sysctl
@@ -1052,7 +1052,7 @@ def route_all(text: str, settings: Settings, find_app=None, spoken: bool = False
 _LINK_CMD = re.compile(r"^\s*(?:(?:please\s+)?(open|go to|visit)\s+(https?://[^\s\"'<>]+)"
                        r"(\s+and\s+(?:then\s+)?(?:summari[sz]e|sum up)(?:\s+it|\s+the page)?)?"
                        r"|(?:summari[sz]e|sum up)\s+(?:this\s+(?:page|link)\s*:?\s*)?(https?://[^\s\"'<>]+))\s*[.!]?\s*$", re.I)
-_FAILED = re.compile(r"^(?:I can't|I couldn't|(?:JARVIS's|My) Edge window isn't|Browser control isn't|Sorry, that didn't work|"
+_FAILED = re.compile(r"^(?:I can't|I couldn't|(?:JARVIS's|My) (?:Edge|browser) window isn't|Browser control isn't|Sorry, that didn't work|"
                      r"WhatsApp isn't linked|'.+' isn't one of|.+ isn't on your approved list|There's no video)", re.I)
 _CHAT_PART = re.compile(r"^(?:tell me|what|what's|whats|how|why|who|when|where|explain|give me|can you tell|do you know|"
                         r"is it|are you|calculate)\b")
@@ -1087,7 +1087,7 @@ CLICK_TYPE_Q = re.compile(rf"^(?:(?:can'?t|cannot|can|could|don'?t|do|are|aren'?
                           rf"^{_CT}(?:\s*(?:,|and|or|&)\s*{_CT})+$|"      # "(can you) click and type"
                           rf"^{_CT}\s+(?:in|on|into)\s+(?:a|an|any|the|other)?\s*(?:websites?|apps?|pages?|browsers?|"
                           rf"windows?|programs?|text\s*box(?:es)?|boxes|things|stuff|everything|anything)$")  # "can you type in a website?"
-CLICK_TYPE = ("Yes. I can click buttons and links, type, press Enter and scroll, in my Edge window and in your other apps. "
+CLICK_TYPE = ("Yes. I can click buttons and links, type, press Enter and scroll, in my browser window and in your other apps. "
               "Just tell me straight out, like “click the first video”, “click play in Spotify” or “type hello in "
               "Notepad”. I won't type in terminals or password boxes, and I ask before anything like Send, Buy or Delete.")
 
@@ -1998,7 +1998,7 @@ class Conversation:
                 await asyncio.sleep(0.5)
                 page = await asyncio.to_thread(self.tools.browser_read)
             if not page:
-                result = ToolResult("My Edge window isn't open. Say “open YouTube” or “open Edge” first.")
+                result = ToolResult("My browser window isn't open. Say “open YouTube” or “open the browser” first.")
             elif not args.get("summary") or not page.get("text"):
                 result = ToolResult(f"You're on {strip_urls(clean_label(page.get('title') or '', 120)) or 'a page with no title'}.",
                                     data=True)
@@ -2190,7 +2190,7 @@ class Conversation:
                 edge = getattr(self.tools, "edge", None)
                 cur = await asyncio.to_thread(edge.current) if edge is not None and await asyncio.to_thread(edge.running) else {}
                 if not (cur.get("url") or "").startswith("http"):
-                    return ToolResult("There's nothing open in my Edge window to put on the TV. Tell me what to show.")
+                    return ToolResult("There's nothing open in my browser window to put on the TV. Tell me what to show.")
                 what = cur["url"]
 
             def site(low: str):

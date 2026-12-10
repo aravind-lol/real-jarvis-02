@@ -139,7 +139,7 @@ def is_jarvis_edge(hwnd: int, profile_marker: str = "edge-agent") -> bool:
     if pid.value not in _EDGE_PIDS:
         try:
             p = psutil.Process(pid.value)
-            _EDGE_PIDS[pid.value] = p.name().lower() == "msedge.exe" and any(profile_marker in a for a in p.cmdline())
+            _EDGE_PIDS[pid.value] = p.name().lower() in ("brave.exe", "msedge.exe") and any(profile_marker in a for a in p.cmdline())
         except Exception:
             _EDGE_PIDS[pid.value] = False
     return _EDGE_PIDS[pid.value]
@@ -151,7 +151,7 @@ def is_jarvis_window(hwnd: int, proc: str, title: str) -> bool:
         return True
     if title == "Spidey" or title.startswith(("Spidey - ", "Spidey and ")):    # the dashboard tab, renamed 27 Oct
         return True
-    if proc == "msedge.exe" and is_jarvis_edge(hwnd, "edge-tv"):     # spidey's mini TV
+    if proc in ("brave.exe", "msedge.exe") and is_jarvis_edge(hwnd, "edge-tv"):     # spidey's mini TV
         return True
     if proc in ("python.exe", "pythonw.exe"):
         pid = wintypes.DWORD()
@@ -222,7 +222,7 @@ class Desktop:
     def describe(self, hwnd: int) -> str:
         proc = window_process(hwnd)
         title = window_title(hwnd)
-        nice = {"spotify.exe": "Spotify", "notepad.exe": "Notepad", "msedge.exe": "Edge", "chrome.exe": "Chrome",
+        nice = {"spotify.exe": "Spotify", "notepad.exe": "Notepad", "msedge.exe": "Edge", "brave.exe": "Brave", "chrome.exe": "Chrome",
                 "explorer.exe": "File Explorer", "code.exe": "VS Code", "cursor.exe": "Cursor"}
         return nice.get(proc) or (title.split(" - ")[-1].strip() if " - " in title else title) or proc.removesuffix(".exe")
 

@@ -310,7 +310,7 @@ def test_shortcuts_in_a_terminal_are_refused(tb):
 
 def test_shortcuts_in_jarvis_edge_use_the_edge_path(tb):
     tb.call("web_search", {"query": "lofi", "site": "youtube"})
-    assert tb.call("browser_key", {"key": "f5"}).text == "Pressed f5 (refresh) in Edge."
+    assert tb.call("browser_key", {"key": "f5"}).text == "Pressed f5 (refresh) in my browser."
     assert ("combo", "f5") in tb.edge_log
     r = tb.call("browser_key", {"key": "ctrl+w"})
     assert r.needs_confirmation and ("combo", "ctrl+w") not in tb.edge_log
@@ -439,7 +439,7 @@ def test_edge_refuses_to_paste_into_a_password_box(edge):
 
 def test_edge_is_honest_about_shortcuts_it_cannot_do_from_outside(edge):
     for combo in ("ctrl+p", "ctrl+s", "f11", "ctrl+shift+t", "ctrl+n"):
-        with pytest.raises(BrowserError, match="can't press that one inside my Edge window"):
+        with pytest.raises(BrowserError, match="can't press that one inside my browser window"):
             edge.edge.press_combo(combo)
     assert not edge.calls
 

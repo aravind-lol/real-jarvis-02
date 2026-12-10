@@ -443,19 +443,19 @@ class ToolBox:
             Tool("web_search", "Search Google, YouTube, Amazon… in the browser.",
                  _obj({"query": {"type": "string"}, "site": {"type": "string"}, "browser": {"type": "string"}}, ["query"]),
                  self._web_search),
-            Tool("browser_type", "Type text into the current page in your own Edge window (submit=true presses Enter).",
+            Tool("browser_type", "Type text into the current page in your own browser window (submit=true presses Enter).",
                  _obj({"text": {"type": "string"}, "submit": {"type": "boolean"}}, ["text"]), self._b_type),
-            Tool("browser_key", "Press a key in your own Edge window.", _obj({"key": {"type": "string"}}, ["key"]), self._b_key),
+            Tool("browser_key", "Press a key in your own browser window.", _obj({"key": {"type": "string"}}, ["key"]), self._b_key),
             Tool("browser_click", "Click something visible on the page by its text, e.g. 'first video'.",
                  _obj({"target": {"type": "string"}, "nth": {"type": "integer"}}, ["target"]), self._b_click),
             Tool("browser_scroll", "Scroll the page.", _obj({"direction": {"type": "string"}}, ["direction"]), self._b_scroll),
-            Tool("browser_media", "Play, pause, mute or skip the video in Edge.",
+            Tool("browser_media", "Play, pause, mute or skip the video in my browser.",
                  _obj({"action": {"type": "string"}}, ["action"]), self._b_media),
-            Tool("browser_fill", "Fill one form field in Edge by its label (dropdowns and checkboxes too).",
+            Tool("browser_fill", "Fill one form field in my browser by its label (dropdowns and checkboxes too).",
                  _obj({"field": {"type": "string"}, "value": {"type": "string"}}, ["field", "value"]), self._b_fill),
-            Tool("browser_check", "Tick or untick a checkbox in Edge by its label.",
+            Tool("browser_check", "Tick or untick a checkbox in my browser by its label.",
                  _obj({"label": {"type": "string"}, "on": {"type": "boolean"}}, ["label"]), self._b_check),
-            Tool("browser_nav", "Back, forward, reload, close tab or new tab in Edge.",
+            Tool("browser_nav", "Back, forward, reload, close tab or new tab in my browser.",
                  _obj({"action": {"type": "string"}}, ["action"]), self._b_nav),
             Tool("system_volume", "Laptop volume: up, down, set (value 0-100), mute, unmute, get.",
                  _obj({"action": {"type": "string"}, "value": {"type": "integer"}}, ["action"]), self._volume),
@@ -482,12 +482,12 @@ class ToolBox:
                  self._screen_pick),
             Tool("window_control", "Switch to, minimise, maximise, restore, snap or close a window; show the desktop.",
                  _obj({"verb": {"type": "string"}, "app": {"type": "string"}}, ["verb"]), self._window_control),
-            Tool("browser_tabs", "List, switch or close tabs in your own Edge window.",
+            Tool("browser_tabs", "List, switch or close tabs in your own browser window.",
                  _obj({"action": {"type": "string"}, "which": {"type": "string"}}, ["action"]), self._b_tabs),
-            Tool("browser_find", "Find a word on the page in your own Edge window and show it.",
+            Tool("browser_find", "Find a word on the page in your own browser window and show it.",
                  _obj({"term": {"type": "string"}, "step": {"type": "integer"}, "count_only": {"type": "boolean"}}),
                  self._b_find),
-            Tool("browser_page_info", "The title or address of the page in your own Edge window.",
+            Tool("browser_page_info", "The title or address of the page in your own browser window.",
                  _obj({"what": {"type": "string"}}, ["what"]), self._b_page_info),
             Tool("open_settings", "Open one of a fixed list of Windows settings pages (Wi-Fi, display, sound…).",
                  _obj({"page": {"type": "string"}, "flip": {"type": "boolean"}}, ["page"]), self._open_settings),
@@ -583,7 +583,7 @@ class ToolBox:
                     self.edge.navigate("new tab")
             except BrowserError as exc:
                 return ToolResult(str(exc))
-            return ToolResult("Opening Edge.")
+            return ToolResult("Opening Brave." if getattr(self.edge, "exe", "") == "brave.exe" else "Opening Edge.")
         hit = self._find_app(name)
         if hit and self.switched_off(*hit):
             return ToolResult(f"You've switched {hit[0].title()} off for me in the Apps list, so I won't open it.")
@@ -716,7 +716,7 @@ class ToolBox:
         if name in ("edge", "browser", "") and self.edge:
             self.edge.open_url(url)
             self.edge_used_at = time.monotonic()
-            return "Edge"
+            return "Brave" if getattr(self.edge, "exe", "") == "brave.exe" else "Edge"
         hit = self.find_app(name) if name and name not in ("default", "browser") else None
         if hit and isinstance(hit[1], str):
             target = hit[1]
@@ -789,7 +789,7 @@ class ToolBox:
         if not self.edge:
             return ToolResult("Browser control isn't available.")
         if not self.edge.running():
-            return ToolResult("My Edge window isn't open yet. Say “open YouTube” or “open Edge” first.")
+            return ToolResult("My browser window isn't open yet. Say “open YouTube” or “open the browser” first.")
         self.edge_used_at = time.monotonic()        # the next "click"/"type" stays in Edge until you switch apps
         return None
 
@@ -933,7 +933,7 @@ class ToolBox:
         """Media keys work for any player. Spotify's window title is the song while it plays, so that's checked."""
         d = self.desktop
         if action in ("forward", "back", "skip ad"):
-            return ToolResult("I can't skip by seconds outside my Edge window. I can play, pause, go to the next or "
+            return ToolResult("I can't skip by seconds outside my browser window. I can play, pause, go to the next or "
                               "previous song, or mute.")
         spotify = d.find_app_window("spotify", visible=False) if (hwnd is None or d.process(hwnd) == "spotify.exe") else None
         if spotify and d.process(spotify) != "spotify.exe":
@@ -1006,7 +1006,7 @@ class ToolBox:
                 return str(exc)
             return hwnd, self._app_name(hwnd)
         if self.edge and self.edge.running():
-            return None, "my Edge window"
+            return None, "my browser window"
         return "There's no window for me to type into. Open one, click where the text should go, and say “type”."
 
     def dictate(self, hwnd: int | None, text: str) -> ToolResult:
@@ -1047,8 +1047,8 @@ class ToolBox:
             field = self.edge.type_text(text, search=True) if args.get("search") else self.edge.type_text(text)
         except BrowserError as exc:
             if self.edge.current()["host"] == "web.whatsapp.com":
-                return ToolResult("WhatsApp isn't linked in my Edge window yet, or no chat is open. Link it once: on your "
-                                  "phone open WhatsApp, Linked devices, and scan the QR code in my Edge window. "
+                return ToolResult("WhatsApp isn't linked in my browser window yet, or no chat is open. Link it once: on your "
+                                  "phone open WhatsApp, Linked devices, and scan the QR code in my browser window. "
                                   "Then say “click” and the contact's name to open their chat.")
             return ToolResult(str(exc))
         if not submit:
@@ -1133,7 +1133,7 @@ class ToolBox:
         if (err := self._need_edge()):
             return err
         if norm == "ctrl+f":
-            return ToolResult("I can't open the find bar in my Edge window from outside. Say “find” and the word, "
+            return ToolResult("I can't open the find bar in my browser window from outside. Say “find” and the word, "
                               "like “find pricing on this page”, and I'll highlight it.")
 
         def go_edge() -> ToolResult:
@@ -1141,11 +1141,11 @@ class ToolBox:
                 self.edge.press_combo(norm)
             except BrowserError as exc:
                 return ToolResult(str(exc))
-            return ToolResult(f"Pressed {norm} ({what}) in Edge.")
+            return ToolResult(f"Pressed {norm} ({what}) in my browser.")
         if norm in CONFIRM_COMBOS:
             host = self.edge.current()["host"]
             return ToolResult("Waiting for confirmation before pressing it.", True,
-                              f"That will press {norm} ({what}) in Edge. Go ahead?", go_edge, risk="high",
+                              f"That will press {norm} ({what}) in my browser. Go ahead?", go_edge, risk="high",
                               fingerprint=("edge", host, norm), verify=self._edge_verify(host))
         return go_edge()
 
@@ -1477,7 +1477,7 @@ class ToolBox:
                 self.desktop.scroll(hwnd, "down" if args.get("continuous") else direction)
             except DesktopError as exc:
                 return ToolResult(str(exc))
-            extra = " I can only keep scrolling on my own in my Edge window." if args.get("continuous") else ""
+            extra = " I can only keep scrolling on my own in my browser window." if args.get("continuous") else ""
             return ToolResult(f"Scrolled {'down' if args.get('continuous') else direction} in {self._app_name(hwnd)}.{extra}")
         if (err := self._need_edge()):
             return err
@@ -1529,7 +1529,7 @@ class ToolBox:
         if state == "none" and self._desktop_on() and action in ("play", "pause", "toggle", "next", "mute", "unmute"):
             return self._d_media(None, action)      # nothing in my Edge window: the music is in some other app
         if state == "none":
-            return ToolResult("There's no video playing in Edge.")
+            return ToolResult("There's no video playing in my browser.")
         return ToolResult({"paused": "Paused.", "playing": "Playing.", "muted": "Muted.", "unmuted": "Sound's back on.",
                            "forward": "Skipped ahead ten seconds.", "back": "Went back ten seconds.",
                            "next": "Next video."}.get(state, "Done."))
@@ -1550,11 +1550,11 @@ class ToolBox:
         """Spotify only plays for a logged-in account, so after pressing play, check that it really started."""
         if state == "none":
             return ToolResult("I can't find anything to play on Spotify's page yet. If it's asking you to log in, "
-                              "log in once in my Edge window and I'll take it from there.")
+                              "log in once in my browser window and I'll take it from there.")
         if state == "unsupported":
             return ToolResult("I can't do that on Spotify. I can play, pause, skip to the next song or mute it.")
         if state == "login":
-            return ToolResult("I can't control Spotify yet: it wants you to log in first. Log in once in my Edge window "
+            return ToolResult("I can't control Spotify yet: it wants you to log in first. Log in once in my browser window "
                               "and I'll take it from there.")
         if state != "pressed":
             return ToolResult({"paused": "Paused.", "next": "Next song.", "muted": "Muted.",
@@ -1564,7 +1564,7 @@ class ToolBox:
             if self.edge.media("is_playing") == "playing":
                 return ToolResult("Playing it on Spotify." if action == "play_result" else "Playing.")
         return ToolResult("I can't get Spotify to start playing: I pressed play, but nothing's playing. Spotify only plays "
-                          "for a logged-in account, so log in once in my Edge window and ask me again.")
+                          "for a logged-in account, so log in once in my browser window and ask me again.")
 
     def _find_field(self, field: str, kinds=("field",)) -> dict | None:
         """The page element whose label best matches what you called it ('email', 'first name', 'country')."""
