@@ -60,6 +60,9 @@ public class MW {
   // (visW x visH) shows. Partly on screen still counts as shown, so it keeps updating.
   public static void ToCorner(IntPtr h, int left, int bottom, int visW, int visH) {
     if (IsIconic(h) || !IsWindowVisible(h)) ShowWindow(h, 4);          // SW_SHOWNOACTIVATE
+    // Shrink it first (it stops at its own minimum): a screen-sized animated window kept on top is a lot of work for
+    // the graphics driver, and a black-screen driver reset happened during a call with it at full size.
+    SetWindowPos(h, new IntPtr(-1), 0, 0, 900, 640, NOACTIVATE | 0x2);  // TOPMOST, NOMOVE
     RECT r = Rect(h);
     SetWindowPos(h, new IntPtr(-1), left - (r.R - r.L - visW), bottom - visH, 0, 0, NOACTIVATE | 0x1);  // TOPMOST, NOSIZE
   }
@@ -91,7 +94,7 @@ function Set-Parked($h) {
   if ((Test-Path $ParkFile) -and [MW]::IsWindowVisible($h) -and -not [MW]::IsIconic($h)) { return }   # already in the corner
   if (-not (Test-Path $ParkFile)) {
     $p = [MW]::Placement($h)
-    $show = $(if (-not [MW]::IsWindowVisible($h)) { 0 } elseif ([MW]::IsIconic($h)) { 7 } elseif ($p.show -eq 3) { 3 } else { 4 })
+    $show = $(if ($script:Opened -or -not [MW]::IsWindowVisible($h)) { 0 } elseif ([MW]::IsIconic($h)) { 7 } elseif ($p.show -eq 3) { 3 } else { 4 })
     @{ show = $show; l = $p.normal.L; t = $p.normal.T; r = $p.normal.R; b = $p.normal.B } |
       ConvertTo-Json -Compress | Set-Content $ParkFile
   }
@@ -101,8 +104,7 @@ function Set-Parked($h) {
   if ($was) { Start-Sleep -Milliseconds 150 }               # a window just shown needs a moment to fill in
 }
 function Restore-Parked($h) {
-  if (-not (Test-Path $ParkFile)) { return }
-  $o = Get-Content $ParkFile -Raw | ConvertFrom-Json
+  try { $o = Get-Content $ParkFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return }   # no file / already put back
   Remove-Item $ParkFile -ErrorAction SilentlyContinue
   [MW]::PutBack($h, [int]$o.l, [int]$o.t, [int]$o.r, [int]$o.b, [int]$o.show)
 }
@@ -153,8 +155,27 @@ function Invoke-Action([string]$act) {
   return $out
 }
 
+$Opened = $false                        # the window didn't exist (MausBot started hidden) and was opened for the call
+function Open-Window {
+  # MausBot started with --omb-hidden has no window at all. Launching the app again only makes the running copy show
+  # its window (single-instance lock), never a second copy.
+  $exe = (Get-Process Jarvis, OpenMausBot -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+  if (-not $exe) { return [IntPtr]::Zero }
+  Start-Process $exe | Out-Null
+  for ($i = 0; $i -lt 100; $i++) {      # up to 10 s, polled every 0.1 s
+    $h = Get-Hwnd
+    if ($h -ne [IntPtr]::Zero) { return $h }
+    Start-Sleep -Milliseconds 100
+  }
+  return [IntPtr]::Zero
+}
 function Invoke-CallAction([string]$act) {
+  $script:Opened = $false
   $h = Get-Hwnd
+  if ($h -eq [IntPtr]::Zero -and $act -in @("start", "mute", "unmute", "mutetoggle")) {
+    $h = Open-Window
+    if ($h -ne [IntPtr]::Zero) { $script:Opened = $true }
+  }
   if ($h -eq [IntPtr]::Zero) {
     return @{ running = [bool](Get-Process Jarvis, OpenMausBot -ErrorAction SilentlyContinue); on_call = $false;
               muted = $false; call_button = $null; error = "MausBot isn't running" }
@@ -170,6 +191,21 @@ function Invoke-CallAction([string]$act) {
     "state" { if (-not $s.hang) { Restore-Parked $h }; return $state }   # call over (maybe ended in MausBot): window back
     "start" {
       if ($s.hang) { $state.note = "already on a call"; return $state }
+      if (-not $s.call) {
+        # MausBot opened on another page (a fresh start shows the inbox): open the bot's chat from the sidebar. Its row
+        # is named "<Bot> · <role> ...", while the message previews under it are named "<Bot>: <text>".
+        $row = $null
+        foreach ($b in $root.FindAll($TS::Descendants, $cond)) {
+          if ($b.Current.Name -match ('^' + [regex]::Escape($Bot) + '\s[^:]')) { $row = $b; break }
+        }
+        if ($row) {
+          Invoke-Button $row
+          for ($i = 0; $i -lt 40 -and -not $s.call; $i++) {      # up to 4 s for the chat to load
+            Start-Sleep -Milliseconds 100
+            $s = Get-State $root
+          }
+        }
+      }
       if (-not $s.call) { $state.error = "no 'Live call with $Bot' button: open the $Bot chat in MausBot"; return $state }
       Invoke-Button $s.call
       for ($i = 0; $i -lt 200; $i++) {       # up to 20 s for the call to come up

@@ -1074,6 +1074,8 @@ async def _mausbot_call(on: bool) -> str:
         S.engine.stop_listening()                   # MausBot takes the microphone
         S.engine.emit({"type": "live", "on": True, "pending": True})   # shown at once; confirmed just below
     try:
+        if on and getattr(S, "mausbot_app", None) is not None:
+            await asyncio.to_thread(S.mausbot_app.ensure, "call")      # re-checks it is really up; starts it if not
         out = await asyncio.to_thread(_mausbot_call_script, "start" if on else "end")
     finally:
         if on:
@@ -1084,8 +1086,9 @@ async def _mausbot_call(on: bool) -> str:
                                                     # the watcher and the call record settle it
     else:
         S.mb_call_on = bool(out.get("on_call"))
-        if on and not S.mb_call_on and out.get("running") and "no 'Live call with" not in err:
+        if on and not S.mb_call_on and out.get("running") and "pressed" in err:
             S.mb_call_on = True                     # pressed but not confirmed in time: same as above
+                                                    # (anything else, e.g. no window or no button, means no call)
     S.mb_muted = bool(out.get("muted")) if S.mb_call_on else False
     _sync_call_hook()
     S.engine.emit({"type": "live", "on": S.mb_call_on, "muted": S.mb_muted})

@@ -544,7 +544,7 @@ def test_mausbot_call_lifecycle(monkeypatch):
     replies, pressed = [], []
     monkeypatch.setattr(server, "_mausbot_call_script", lambda a, bot="": pressed.append(a) or replies.pop(0))
     for k, v in {"engine": Eng(), "gate": Gate(), "live": None, "mb_call_on": False, "mb_muted": False,
-                 "mb_call_pending": False, "mb_call_watch": None}.items():
+                 "mb_call_pending": False, "mb_call_watch": None, "mausbot_app": None}.items():
         monkeypatch.setattr(server.S, k, v, raising=False)
 
     async def go():
@@ -562,6 +562,18 @@ def test_mausbot_call_lifecycle(monkeypatch):
         replies.append({"on_call": False, "running": True, "error": "no 'Live call with Jarvis' button: open the Jarvis chat"})
         await server._mausbot_call(True)
         assert server.S.mb_call_on is False
+        # MausBot running with no window to press anything in: not a call, and the call keys stay out of the way
+        replies.append({"on_call": False, "running": True, "error": "MausBot isn't running"})
+        await server._mausbot_call(True)
+        assert server.S.mb_call_on is False and server._call_keys_active() is False
+        # the button really was pressed but the call hadn't shown yet: counted as on, so the next press hangs up
+        replies.append({"on_call": False, "running": True, "error": "pressed the call button but no call came up within 20 s"})
+        await server._mausbot_call(True)
+        assert server.S.mb_call_on is True
+        server.S.mb_call_watch.cancel()
+        replies.append({"on_call": False, "running": True})
+        await server._mausbot_call(False)
+        assert server.S.mb_call_on is False
         # kill switch: no new call, no key presses
         server.S.gate.killed.set()
         assert "kill switch" in await server._mausbot_call(True)
@@ -574,4 +586,4 @@ def test_mausbot_call_lifecycle(monkeypatch):
         await asyncio.sleep(0.1)
         assert server.S.mb_call_on is False and server.S.engine.say_hook is None
     asyncio.run(go())
-    assert pressed == ["start", "end", "start", "state"]
+    assert pressed == ["start", "end", "start", "start", "start", "end", "state"]
