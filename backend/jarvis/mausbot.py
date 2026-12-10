@@ -21,8 +21,14 @@ import httpx
 WAIT_S = 50              # one request waits this long for the bot (MausBot's own default); then it's "still working"
 _THREAD = re.compile(r"^[\w-]{1,128}$")
 # What the bot is told about where its answer goes. Spidey reads replies aloud in voice mode.
-SPOKEN = ("[Said aloud to you through Spidey, your voice on this laptop. Reply as yourself, warmly and naturally, like a "
-          "companion talking: one to three short spoken sentences, no markdown.]")
+ENGLISH_ONLY = True      # set from the english_only setting at start-up (server.py)
+SPOKEN_BASE = ("[Said aloud to you through Spidey, your voice on this laptop. Reply as yourself, warmly and naturally, like a "
+               "companion talking: one to three short spoken sentences, no markdown.")
+SPOKEN_ENGLISH = " Reply in English only, whatever language the words seem to be in: they are English, possibly misheard."
+
+
+def spoken_note() -> str:
+    return SPOKEN_BASE + (SPOKEN_ENGLISH if ENGLISH_ONLY else "") + "]"
 
 
 @dataclass
@@ -53,7 +59,7 @@ class MausBot:
 
     async def ask(self, text: str, thread: str | None = None, spoken: bool = False) -> Reply:
         """Send one request to the bot (in the given MausBot thread) and wait for its answer."""
-        message = f"{SPOKEN}\n{text}" if spoken else text
+        message = f"{spoken_note()}\n{text}" if spoken else text
         body = {"message": message[:20000], "wait": WAIT_S, **({"thread": thread} if thread and _THREAD.match(thread) else {})}
         return await self._call("POST", json=body)
 

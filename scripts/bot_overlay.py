@@ -416,7 +416,7 @@ class Link(threading.Thread):
         self.events: queue.Queue = queue.Queue()      # transcripts and send errors, handled on the Tk thread
         self.cloud_reason = ""                        # why not: "starting" while MausBot comes up in the background
         self.live, self.live_name = False, "Jarvis"   # a live call is on (Spidey's or MausBot's own), and with whom
-        self.live_muted = False                       # the call's microphone is muted (Ctrl+A let go, or Ctrl+Windows)
+        self.live_muted = False                       # the call's microphone is muted (Ctrl+Q let go, or Ctrl+Windows)
         self.cloud: bool | None = None                # JARVIS's brain, MausBot: answering (True), not reachable (False), unknown
         self.edge_media: dict = {}                    # what JARVIS's Edge is playing: {"playing", "title"}
         self.spotify: str | None = None               # the Spotify app's window title (see spotify_title)

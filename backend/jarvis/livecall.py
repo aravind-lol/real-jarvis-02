@@ -28,6 +28,8 @@ DELEGATION_SETTLE_S = 0.7      # the words of a request may still be arriving wh
 GOODBYE_S = 4.0
 STATUS_EVERY_S = 30.0
 IDLE_MINUTES = 5
+ENGLISH_ONLY = True               # set from the english_only setting at start-up (server.py)
+DEBUG_WORDS = bool(os.environ.get("SPIDEY_CALL_DEBUG"))   # test runs only: the timing log also holds what the voice said
 RELAY_POLL_S = 15.0
 APPEND_BYTES = 500             # how much the voice is given at once
 SPOKEN_CHUNKS = 3              # a voice reading four minutes of a report is not a conversation
@@ -71,7 +73,11 @@ def live_rules(name: str = "Spidey") -> str:
         "Never ask the user whether you may look something up or check something. When it needs checking, delegate at once and "
         "say briefly that you are checking.",
         "Speak warmly and naturally, at an unhurried pace. Keep replies short: one or two sentences unless the user asks for "
-        "more. Speak the language the user speaks.",
+        "more.",
+        *(["Language: speak English only, always, from your first word to your last. The user speaks English: if some audio "
+           "sounds like another language, it is background noise or a mishearing, so take it as unclear English and ask them "
+           "to say it again in English. Never answer in, switch to, or mix in another language, even if asked."]
+          if ENGLISH_ONLY else ["Speak the language the user speaks."]),
         "",
         "Backchannel policy: Use light backchannels. Acknowledge naturally without competing with the user.",
         "Interruption policy: Stop speaking when the user interrupts. Listen to what they say.",
@@ -116,7 +122,8 @@ def live_setup(model: str = LIVE_MODEL, voice: str = LIVE_VOICE) -> dict:
     return {
         "model": f"models/{model}",
         "generationConfig": {"responseModalities": ["AUDIO"],
-                             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
+                             "speechConfig": {**({"languageCode": "en-US"} if ENGLISH_ONLY else {}),
+                                              "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
         "systemInstruction": {"parts": [{"text": live_rules(live_name())}]},
         "tools": [{"functionDeclarations": [{
             "name": "delegate",
@@ -226,6 +233,10 @@ class LiveCall:
         self.work_started = self.last_status = self.last_activity = time.monotonic()
         self.tasks: set = set()
         self.token_task: asyncio.Task | None = None   # the first token, minted at call start (server.py)
+        self.muted = False
+        self.voice_speaking = False                   # the voice is talking right now (the bot lip-syncs to it)
+        self.on_caption: Callable[[str, str], None] | None = None   # (who, text): shown over Spidey as the call goes
+        self.on_voice: Callable[[bool], None] | None = None         # the voice started / stopped speaking
         self.last_answer: list[str] = []              # what the voice was last given to say, and when
         self.last_answer_at = 0.0
         self.t0 = time.monotonic()
@@ -253,6 +264,15 @@ class LiveCall:
                            "delegationId": delegation})
         del self.queue[:-50]
         self.wake.set()
+
+    def set_muted(self, muted: bool) -> None:
+        """The window's microphone off or on (Ctrl+Q, Ctrl+Windows, the dashboard): it is told, and Spidey keeps the state."""
+        if self.closed or muted == self.muted:
+            return
+        self.muted = muted
+        self.queue.append({"type": "mute", "on": muted})
+        self.wake.set()
+        self._voice(self.voice_speaking)          # the bot's state follows (idle while muted)
 
     def close(self) -> None:
         if self.closed:
@@ -288,11 +308,18 @@ class LiveCall:
             if kind == "spoke":
                 self.mark(f"voice finished a turn: spoke {ms('words')} words over {(ms('endMs') - ms('startMs')) / 1000:.1f} s "
                           f"(its clock {ms('startMs') / 1000:.1f}-{ms('endMs') / 1000:.1f} s)"
-                          + (f' said: "{str(e.get("say"))[:240]}"' if e.get("say") else ""))
+                          + (f' said: "{str(e.get("say"))[:240]}"' if e.get("say") and DEBUG_WORDS else ""))   # words only when testing
+                if str(e.get("say", "")).strip():
+                    self._caption("voice", str(e["say"]).strip()[:400])
+                self._voice(False)
             elif kind == "heard":
                 self.mark(f"words heard ({len(str(e.get('text', '')).split())} words, its clock {ms('startMs') / 1000:.1f} s)")
+                if str(e.get("text", "")).strip():
+                    self._caption("you", str(e["text"]).strip()[:400])
             elif kind == "note":
                 self.mark(f"voice page: {re.sub(r'[^A-Za-z: ]', '', str(e.get('what', '')))[:44]}   [its clock {ms('t') / 1000:.1f} s]")
+                if e.get("what") == "voice audio started":
+                    self._voice(True)
             elif kind in ("connected", "delegate"):
                 self.mark({"connected": "voice line connected", "delegate": "voice handed over a request"}[kind])
             if kind == "heard" and str(e.get("text", "")).strip():
@@ -303,6 +330,32 @@ class LiveCall:
                 self._spawn(self._delegate_soon(str(e.get("id", ""))[:120], ms("atMs", None)))
             elif kind == "ended":
                 self.on_end()
+
+    def _caption(self, who: str, text: str) -> None:
+        if self.on_caption is not None:
+            try:
+                self.on_caption(who, text)
+            except Exception:                     # noqa: BLE001 — a caption can never break the call
+                pass
+
+    def state(self) -> str:
+        """What the call is doing, in the floating bot's words: speaking, thinking (work in progress), listening, or
+        idle (the microphone is muted)."""
+        if self.closed:
+            return "idle"
+        if self.voice_speaking:
+            return "speaking"
+        if self.jobs:
+            return "thinking"
+        return "idle" if self.muted else "listening"
+
+    def _voice(self, speaking: bool) -> None:
+        self.voice_speaking = speaking
+        if self.on_voice is not None:
+            try:
+                self.on_voice(speaking)
+            except Exception:                     # noqa: BLE001
+                pass
 
     def take_request(self, at: float | None, grace: float = 1500) -> tuple[str, str]:
         """The words spoken since the previous request, up to a little past the delegation point; and the same words
@@ -343,6 +396,7 @@ class LiveCall:
         if not self.jobs:
             self.work_started = self.last_status = time.monotonic()
         self.jobs += 1
+        self._voice(self.voice_speaking)              # the bot thinks while the work runs
         try:
             async with self.work_lock:      # one request at a time, in the order asked
                 reply = "" if self.closed else await self.handle(said)
@@ -350,6 +404,7 @@ class LiveCall:
             reply = f"That could not be done just now: {str(exc)[:200]}"
         finally:
             self.jobs -= 1
+            self._voice(self.voice_speaking)
         self.last_activity = time.monotonic()
         self.mark("answer ready, handed to the voice")
         if self.goodbye or self.closed:

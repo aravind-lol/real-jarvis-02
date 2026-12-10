@@ -6,7 +6,7 @@ import httpx
 
 from conftest import FakeBrain
 from jarvis.conversation import SAY_BRAIN, Conversation
-from jarvis.mausbot import SPOKEN, MausBot, Reply
+from jarvis.mausbot import MausBot, Reply, spoken_note
 from jarvis.tools import Reminders, ToolBox
 
 URL = "http://127.0.0.1:8800/hooks/api/bots/bot-1/messages"
@@ -39,7 +39,7 @@ def test_ask_sends_the_message_with_the_key_and_reads_the_reply():
 def test_spoken_requests_say_where_the_answer_goes():
     m, seen = bot(lambda r: httpx.Response(200, json={"reply": "Ok.", "thread": "t"}))
     run(m.ask("tell me a joke", spoken=True))
-    assert json.loads(seen[0].content)["message"] == f"{SPOKEN}\ntell me a joke"
+    assert json.loads(seen[0].content)["message"] == f"{spoken_note()}\ntell me a joke"
 
 
 def test_working_and_approval_states_and_following_up():
@@ -399,10 +399,10 @@ def test_brain_direct_still_starts_and_ends_calls_here(settings):
     assert calls == [True, False] and brain.calls == []
 
 
-def test_mausbot_call_is_the_default():
+def test_spidey_voice_call_is_the_default():
     from jarvis import config
     d = config.SHIPPED_DEFAULTS
-    assert d["live_via"] == "mausbot" and d["voice_live"] is True and d["brain_direct"] is True
+    assert d["live_via"] == "spidey" and d["voice_live"] is True and d["brain_direct"] is True
     assert d["call_keys"] is True and d["listen_hotkey"] == "ctrl+alt+j"
 
 
@@ -417,19 +417,18 @@ def _keys():
 DOWN, UP = 0x0100, 0x0101
 
 
-def test_ctrl_a_held_is_push_to_talk():
+def test_ctrl_q_held_is_push_to_talk():
     k, seen = _keys()
-    for msg, vk in [(DOWN, 0xA2), (DOWN, 0x41), (DOWN, 0x41), (DOWN, 0x41), (UP, 0x41), (UP, 0xA2)]:
-        k._on_key(msg, vk)                                # auto-repeat of A doesn't fire again
-    assert seen == [("talk", True), ("talk", False)]
+    eaten = [k._on_key(m, v) for m, v in [(DOWN, 0xA2), (DOWN, 0x51), (DOWN, 0x51), (DOWN, 0x51), (UP, 0x51), (UP, 0xA2)]]
+    assert seen == [("talk", True), ("talk", False)]       # auto-repeat of Q doesn't fire again
+    assert eaten == [False, True, True, True, True, False]  # Ctrl passes; the call's Q never reaches the app (Ctrl+Q quits many)
     k, seen = _keys()
-    for msg, vk in [(DOWN, 0xA2), (DOWN, 0x41), (UP, 0xA2), (UP, 0x41)]:
+    for msg, vk in [(DOWN, 0xA2), (DOWN, 0x51), (UP, 0xA2), (UP, 0x51)]:
         k._on_key(msg, vk)                                # letting go of Ctrl first also ends it, once
     assert seen == [("talk", True), ("talk", False)]
     k, seen = _keys()
-    for msg, vk in [(DOWN, 0x41), (UP, 0x41)]:
-        k._on_key(msg, vk)                                # plain A is just typing
-    assert seen == []
+    assert [k._on_key(m, v) for m, v in [(DOWN, 0x51), (UP, 0x51)]] == [False, False]
+    assert seen == []                                     # plain Q is just typing
 
 
 def test_ctrl_then_windows_toggles_and_start_never_sees_it():
@@ -506,7 +505,7 @@ def test_call_keys_only_during_a_call_and_never_eat_the_kill_chord():
     seen, on = [], [False]
     k = CallKeys(lambda d: seen.append(("talk", d)), lambda: seen.append(("toggle",)), lambda: on[0], held=None)
     k._fire = lambda fn, *a: fn(*a)
-    ev = [(DOWN, 0xA2), (DOWN, 0x41), (UP, 0x41), (DOWN, 0x5B), (UP, 0x5B), (UP, 0xA2)]
+    ev = [(DOWN, 0xA2), (DOWN, 0x51), (UP, 0x51), (DOWN, 0x5B), (UP, 0x5B), (UP, 0xA2)]
     assert [k._on_key(m, v) for m, v in ev] == [False] * 6 and seen == []   # no call: every key is left alone
     on[0] = True
     eaten = [k._on_key(m, v) for m, v in [(DOWN, 0xA2), (DOWN, 0x5B), (DOWN, 0xA4), (DOWN, 0x08), (UP, 0x08),
@@ -522,8 +521,8 @@ def test_lost_ctrl_key_up_is_recovered():
     k._on_key(DOWN, 0xA2)                                  # Ctrl down ... its key-up goes to the secure desktop
     assert k._on_key(DOWN, 0x5B) is False                  # a plain Windows press later isn't swallowed (Start opens)
     k._on_key(UP, 0x5B)
-    k._on_key(DOWN, 0x41)
-    assert seen == []                                      # and plain A isn't push-to-talk
+    k._on_key(DOWN, 0x51)
+    assert seen == []                                      # and plain Q isn't push-to-talk
 
 
 def test_mausbot_call_lifecycle(monkeypatch):
@@ -587,3 +586,21 @@ def test_mausbot_call_lifecycle(monkeypatch):
         assert server.S.mb_call_on is False and server.S.engine.say_hook is None
     asyncio.run(go())
     assert pressed == ["start", "end", "start", "start", "start", "end", "state"]
+
+
+def test_english_only_by_default_and_the_bot_follows_the_call():
+    from jarvis import config, livecall, mausbot
+    assert config.SHIPPED_DEFAULTS["english_only"] is True
+    setup = livecall.live_setup()
+    assert setup["generationConfig"]["speechConfig"]["languageCode"] == "en-US"
+    assert "English only" in setup["systemInstruction"]["parts"][0]["text"]
+    assert "English only" in mausbot.spoken_note()
+    call = livecall.LiveCall.__new__(livecall.LiveCall)      # state() needs no running call
+    call.closed, call.voice_speaking, call.jobs, call.muted = False, False, 0, False
+    assert call.state() == "listening"
+    call.jobs = 1
+    assert call.state() == "thinking"
+    call.voice_speaking = True
+    assert call.state() == "speaking"
+    call.voice_speaking, call.jobs, call.muted = False, 0, True
+    assert call.state() == "idle"

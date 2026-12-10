@@ -176,7 +176,7 @@ VK_WIN_KEYS = {0x5B, 0x5C}                         # Left / Right Windows key
 VK_SHIFT, VK_ALT, VK_CTRL = 0x10, 0x12, 0x11
 VK_MODIFIERS = {0x10, 0x12, 0xA0, 0xA1, 0xA4, 0xA5, 0x14}   # Shift, Alt (left/right), Caps Lock
 VK_NEVER_EAT = VK_MODIFIERS | {0x08, 0x13}                 # and Backspace / Pause: the kill chord always gets through
-VK_A = 0x41
+VK_TALK = 0x51                                              # Q: Ctrl+Q is the call's push-to-talk
 
 
 def _held(vk: int) -> bool:
@@ -188,8 +188,8 @@ class CallKeys:
     """The call's two keyboard controls, watched with a low-level hook (RegisterHotKey can't see a key being let go,
     and can't take Ctrl+Windows on its own). They act only while `active()` says a call is on; otherwise every key
     is left alone:
-      - hold Ctrl+A: `talk(True)` when it goes down, `talk(False)` when A or Ctrl is let go (push-to-talk). Only
-        watched, never blocked, so Ctrl+A still selects all. Not with Shift or Alt (Ctrl+Shift+A, AltGr letters);
+      - hold Ctrl+Q: `talk(True)` when it goes down, `talk(False)` when Q or Ctrl is let go (push-to-talk). While
+        the call is on that Q is kept from the app (Ctrl+Q quits many of them). Not with Shift or Alt (AltGr letters);
       - hold Ctrl, tap Windows: `toggle()` (mute on / off). That Windows key press is kept from Windows, so Start
         doesn't open; so is any ordinary key pressed with it (keys already held, and Shift / Alt, always pass).
     Nothing is ever sent. Keys typed by programs are ignored. The callbacks run one at a time, in order, on one
@@ -282,13 +282,18 @@ class CallKeys:
         if up and vk in self._eaten:
             self._eaten.discard(vk)
             return True
-        if vk == VK_A:
+        if vk == VK_TALK:
             if down and not repeat and self._ctrl and not self._talking and self.active_now() and \
                     not self._phys(VK_SHIFT) and not self._phys(VK_ALT):
                 self._talking = True
                 self._fire(self.talk, True)
-            elif up:
+                return True                              # Ctrl+Q quits many apps: this one is the call's
+            if down and self._talking:
+                return True                              # its auto-repeat
+            if up:
+                was = self._talking
                 self._end_talk()
+                return was                               # the key-up of a press that was kept
         return False
 
     def _end_talk(self) -> None:

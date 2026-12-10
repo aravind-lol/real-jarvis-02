@@ -34,9 +34,10 @@ DEFAULTS: dict = {
     # chat = type and read (no mic, no voice, no speech models in memory: lightest) | voice = talk and hear
     "io_mode": "voice",
     "brain_direct": True,                # every request goes straight to MausBot (False: Spidey's own command rules first)
-    "live_via": "mausbot",               # calls are MausBot's own Live call, its buttons pressed for you ("spidey": Spidey's Gemini call)
+    "live_via": "spidey",                # calls are Spidey's own Gemini voice, in a hidden window, every request to MausBot ("mausbot": MausBot's own call window, its buttons pressed for you)
     "voice_live": True,                  # the talk hotkey (Ctrl+Alt+J) starts and ends the call
-    "call_keys": True,                   # hold Ctrl+A to talk on a call (muted when let go); Ctrl+Windows mutes / unmutes
+    "english_only": True,                # the call's voice and the brain speak and answer in English only (False: any language)
+    "call_keys": True,                   # hold Ctrl+Q to talk on a call (muted when let go); Ctrl+Windows mutes / unmutes
     "mode": "push_to_talk",              # push_to_talk | hands_free
     "listen_hotkey": "ctrl+alt+j",       # works in any window: press, speak, JARVIS answers (no wake word)
     "activation": "wake_word",           # hands-free trigger: wake_word | voice

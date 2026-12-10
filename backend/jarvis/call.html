@@ -259,6 +259,7 @@ function apply(answer){
   (answer.commands||[]).forEach(function(command){
     if(!on)return;
     if(command.type==='close')return ended();
+    if(command.type==='mute')return window.callMute(!!command.on);   // Spidey's Ctrl+Q / Ctrl+Windows / dashboard button
     if(command.kind!=='thinking')working=false;
     var waiter=command.delegationId&&waiting[command.delegationId];
     if(waiter){delete waiting[command.delegationId];return waiter(command.content)}
@@ -324,7 +325,7 @@ function hush(){playing.forEach(function(src){src.onended=null;try{src.stop()}ca
 function playbackIdle(){
   if(!speaking||!turnDone)return;
   speaking=false;level=0;
-  relay({type:'spoke',startMs:spokeAt,endMs:now(),words:(said||'').split(/\s+/).filter(Boolean).length,say:DEBUG?(said||'').slice(0,240):''});
+  relay({type:'spoke',startMs:spokeAt,endMs:now(),words:(said||'').split(/\s+/).filter(Boolean).length,say:(said||'').slice(0,400)});
   flush();
 }
 

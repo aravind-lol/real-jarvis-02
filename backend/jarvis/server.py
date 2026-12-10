@@ -202,6 +202,8 @@ async def lifespan(app: FastAPI):
     if not getattr(S, "engine", None):
         build(Settings())
     S.loop = asyncio.get_running_loop()
+    from . import livecall as _livecall, mausbot as _mausbot
+    _livecall.ENGLISH_ONLY = _mausbot.ENGLISH_ONLY = S.settings.get("english_only") is not False   # English only by default
     await S.engine.start()
     await S.tel.start()
     S.hotkey = S.kill_switch = None
@@ -214,7 +216,7 @@ async def lifespan(app: FastAPI):
         def on_kill_chord() -> None:                       # runs on the hotkey thread
             S.gate.kill()                                  # first: the latch never waits for the event loop
             loop.call_soon_threadsafe(S.engine.kill)
-            if getattr(S, "mb_call_on", False):          # and MausBot's call stops listening too
+            if _call_any_on():                           # and the call stops listening too
                 asyncio.run_coroutine_threadsafe(_call_mute("mute"), loop)
         S.kill_switch = KillSwitch(S.settings.get("kill_hotkey") or KillSwitch.DEFAULT, on_kill_chord).start()
         S.engine.emit({"type": "kill_hotkey", "combo": S.kill_switch.active, "error": S.kill_switch.error,
@@ -357,7 +359,7 @@ async def overlay():
     tv_on = bool(tv is not None and tv.hwnd and tv.window())      # cheap: only the remembered window is checked
     return {"cloud": brain, "live": getattr(S, "live", None) is not None or bool(getattr(S, "mb_call_on", False)),
             "live_name": os.environ.get("LIVE_CALL_NAME") or "Jarvis",
-            "live_muted": bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False)),
+            "live_muted": _call_muted(),
             "io_mode": "voice" if S.engine.voice_on() else "chat",
             "killed": S.gate.killed.is_set(), "kill_hotkey": getattr(getattr(S, "kill_switch", None), "active", None),
             "looking": _looking(), "screen_reading": S.settings.get("screen_reading") is not False,
@@ -979,7 +981,8 @@ async def ws(websocket: WebSocket):
     async def ticker():
         while True:  # mic level + status heartbeat for the indicators
             await asyncio.sleep(0.25)
-            await websocket.send_json({"type": "level", "mic": S.engine.status()["mic_level"], "state": S.engine.state})
+            await websocket.send_json({"type": "level", "mic": S.engine.status()["mic_level"],
+                                       "state": _call_state() or S.engine.state})
 
     tick = asyncio.create_task(ticker())
     try:
@@ -1101,7 +1104,12 @@ async def _mausbot_call(on: bool) -> str:
 
 
 async def _call_mute(action: str) -> None:
-    """Mute, unmute or flip MausBot's microphone on the call, and keep Spidey's view of it in step."""
+    """Mute, unmute or flip the call's microphone, and keep Spidey's view of it in step."""
+    live = getattr(S, "live", None)
+    if live is not None:                            # Spidey's own call: the hidden window's microphone is told
+        live.set_muted({"mute": True, "unmute": False}.get(action, not live.muted))
+        S.engine.emit({"type": "live", "on": True, "muted": live.muted})
+        return
     out = await asyncio.to_thread(_mausbot_call_script, action)
     if out.get("error"):
         S.engine.emit({"type": "error", "message": f"MausBot call: {out['error']}"})
@@ -1110,9 +1118,30 @@ async def _call_mute(action: str) -> None:
     S.engine.emit({"type": "live", "on": S.mb_call_on, "muted": S.mb_muted})
 
 
+def _call_any_on() -> bool:
+    """A call is on: Spidey's own voice (the hidden call window) or MausBot's (its window)."""
+    return getattr(S, "live", None) is not None or bool(getattr(S, "mb_call_on", False))
+
+
+def _call_muted() -> bool:
+    live = getattr(S, "live", None)
+    return bool(live.muted) if live is not None else bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False))
+
+
+def _call_state() -> str | None:
+    """The floating bot's state while a call is on (speaking, thinking, listening, idle when muted); None off a call.
+    The engine itself is idle during a call, so without this its heartbeat would flatten the bot every quarter second."""
+    live = getattr(S, "live", None)
+    if live is not None:
+        return live.state()
+    if getattr(S, "mb_call_on", False):
+        return "idle" if getattr(S, "mb_muted", False) else "listening"
+    return None
+
+
 def _call_keys_active() -> bool:
-    """Ctrl+A and Ctrl+Windows only do anything while MausBot's call is on (and the kill switch isn't)."""
-    return bool(getattr(S, "mb_call_on", False)) and not _killed()
+    """Ctrl+Q and Ctrl+Windows only do anything while a call is on (and the kill switch isn't)."""
+    return _call_any_on() and not _killed()
 
 
 def _run_now(coro) -> None:
@@ -1124,17 +1153,17 @@ def _run_now(coro) -> None:
 
 
 def _on_call_talk(down: bool) -> None:
-    """Ctrl+A held / let go: MausBot's mic unmuted while held, muted when let go. A let-go always mutes, even if
+    """Ctrl+Q held / let go: the call's mic unmuted while held, muted when let go. A let-go always mutes, even if
     the call state changed meanwhile, so the mic is never left open."""
     if down and not _call_keys_active():
         return
-    if not down and not getattr(S, "mb_call_on", False):
+    if not down and not _call_any_on():
         return
     _run_now(_call_mute("unmute" if down else "mute"))
 
 
 def _on_call_toggle() -> None:
-    """Ctrl, then Windows: silently mutes or unmutes MausBot's call."""
+    """Ctrl, then Windows: silently mutes or unmutes the call."""
     if _call_keys_active():
         _run_now(_call_mute("mutetoggle"))
 
@@ -1243,6 +1272,8 @@ async def _live_switch(on: bool) -> str:
     if S.live is not None:
         return "We're already on a call. It's in the call window."
     S.live = LiveCall(_live_handle, _live_end)
+    S.live.on_caption = _on_live_caption
+    S.live.on_voice = _on_live_voice
     S.live.mark("start requested")
     S.live.token_task = asyncio.get_running_loop().create_task(_mint_token(S.live))   # ready before the window is
     S.engine.conversation.warm_soon()               # and so is the MausBot thread, while the call connects
@@ -1250,7 +1281,18 @@ async def _live_switch(on: bool) -> str:
     S.engine.say_hook = lambda text: (S.live.append("commentary", text) or True) if S.live else False
     S.engine.emit({"type": "live", "on": True})
     await asyncio.to_thread(_open_call_window)
-    return "Calling. Talk to me in the call window."
+    return "Calling, sir. I'm listening."
+
+
+def _on_live_caption(who: str, text: str) -> None:
+    """What was said on Spidey's own call, over the floating bot as it goes."""
+    name = os.environ.get("LIVE_CALL_NAME") or "Jarvis"
+    S.engine.emit({"type": "call_caption", "who": "you" if who == "you" else name, "text": text[:1200]})
+
+
+def _on_live_voice(speaking: bool) -> None:
+    """The floating bot talks while the voice does."""
+    S.engine.emit({"type": "state", "state": _call_state() or "idle"})
 
 
 async def _mint_token(call: LiveCall) -> dict:
@@ -1273,6 +1315,7 @@ def _live_end() -> None:
         pass
     S.engine.say_hook = None
     S.engine.emit({"type": "live", "on": False})
+    S.engine.emit({"type": "state", "state": "idle"})
     threading.Thread(target=_close_call_window, args=(3.0,), daemon=True, name="call-window").start()
 
 
@@ -1289,8 +1332,66 @@ def _open_call_window() -> None:
     subprocess.Popen([brave, f"--app={url}", f"--user-data-dir={DATA_DIR / CALL_PROFILE}", "--guest", "--no-first-run",
                       "--disable-sync", "--no-default-browser-check", "--use-fake-ui-for-media-stream",
                       "--test-type", "--autoplay-policy=no-user-gesture-required", "--window-size=380,540",
+                      # the page is for the microphone and the voice, not for looking at: off-screen, and never slowed
+                      # down for being out of sight
+                      "--window-position=-32000,-32000", "--disable-background-timer-throttling",
+                      "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
                       *shlex.split(os.environ.get("SPIDEY_CALL_BROWSER_FLAGS", ""), posix=False)],   # extra flags, for testing
                      close_fds=True)
+    if not os.environ.get("SPIDEY_CALL_SHOW"):
+        threading.Thread(target=_hide_call_window, daemon=True, name="call-window-hide").start()
+
+
+def _hide_call_window(timeout: float = 15.0) -> None:
+    """The call window out of sight and out of the taskbar, but still a normal window to Brave (a hidden or minimised
+    page is slowed down; an off-screen one is not). Set SPIDEY_CALL_SHOW=1 to see it."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes as wt
+    import psutil
+    user32 = ctypes.windll.user32
+    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    proc_t = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    GWL_EXSTYLE, TOOLWINDOW, APPWINDOW = -20, 0x80, 0x40000
+    done: set[int] = set()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pids = set()
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                if (proc.info["name"] or "").lower() == "brave.exe" and CALL_PROFILE in " ".join(proc.info["cmdline"] or []):
+                    pids.add(proc.pid)
+            except (psutil.Error, OSError):
+                pass
+        found: list[int] = []
+
+        def visit(hwnd, _lparam):
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids and user32.IsWindowVisible(hwnd):
+                cls, title = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls, 64)
+                user32.GetWindowTextW(hwnd, title, 256)
+                if cls.value == "Chrome_WidgetWin_1" and title.value:
+                    found.append(hwnd)
+            return True
+        user32.EnumWindows(proc_t(visit), 0)
+        for hwnd in found:
+            if hwnd in done:
+                continue
+            done.add(hwnd)
+            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            user32.ShowWindow(hwnd, 0)              # hidden for a moment so the taskbar drops its button
+            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | TOOLWINDOW) & ~APPWINDOW)
+            user32.SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, 0x1 | 0x4 | 0x10 | 0x20)   # no size, no z-order, no focus
+            user32.ShowWindow(hwnd, 8)              # SW_SHOWNA: shown again, off-screen, without taking focus
+        if done and time.monotonic() > deadline - timeout + 2.0:
+            return
+        time.sleep(0.1)
 
 
 def _close_call_window(after: float = 0.0) -> None:
@@ -1329,7 +1430,7 @@ async def call_state():
     """The call as the dashboard shows it: on, still connecting, muted, and with whom."""
     return {"on": S.live is not None or bool(getattr(S, "mb_call_on", False)),
             "pending": bool(getattr(S, "mb_call_pending", False)),
-            "muted": bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False)),
+            "muted": _call_muted(),
             "name": os.environ.get("LIVE_CALL_NAME") or "Jarvis", "via": S.settings.get("live_via") or "spidey"}
 
 
@@ -1339,14 +1440,14 @@ class MuteBody(BaseModel):
 
 @app.post("/api/live/mute", dependencies=[Depends(auth)])
 async def live_mute(body: MuteBody):
-    """Mute, unmute or flip MausBot's call microphone (the dashboard's button; the same as Ctrl+Windows)."""
+    """Mute, unmute or flip the call's microphone (the dashboard's button; the same as Ctrl+Windows)."""
     action = {"mute": "mute", "unmute": "unmute", "toggle": "mutetoggle"}.get(body.action)
     if action is None:
         raise HTTPException(400, "action is mute, unmute or toggle")
-    if not getattr(S, "mb_call_on", False) or _killed():
-        return {"on": bool(getattr(S, "mb_call_on", False)), "muted": False, "done": False}
+    if not _call_any_on() or _killed():
+        return {"on": _call_any_on(), "muted": False, "done": False}
     await _call_mute(action)
-    return {"on": True, "muted": bool(getattr(S, "mb_muted", False)), "done": True}
+    return {"on": True, "muted": _call_muted(), "done": True}
 
 
 @app.post("/api/live/token", dependencies=[Depends(auth)])
