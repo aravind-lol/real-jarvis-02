@@ -66,16 +66,43 @@ window.callView=function(){
   return {on:on,state:!on?'ended':connecting?'connecting':speaking?'speaking':working?'working':'listening',
           muted:muted,level:speaking?level:0,caption:(speaking?said:heard||shownHeard).slice(-160)};
 };
+var activityOn=false,openMic=false,vadOn=false,vadLoud=0,vadQuiet=0,vadFloor=0.004,pre=[];
+function startAct(){if(activityOn)return;activityOn=true;send({realtimeInput:{activityStart:{}}})}
+function endAct(){if(!activityOn)return;activityOn=false;send({realtimeInput:{activityEnd:{}}})}
+function sendPcm(a){send({realtimeInput:{audio:{mimeType:'audio/pcm;rate=16000',data:b64(a.buffer)}}})}
+// Continuous listening (Ctrl+Windows): the call takes its own turns. Gemini's detection is off in hold-to-talk calls, so this
+// page listens for you starting and stopping, with a little audio kept from just before you started so no first word is lost.
+function vadChunk(){
+  var sum=0;for(var i=0;i<pcm.length;i++){var v=pcm[i]/32768;sum+=v*v}
+  var rms=Math.sqrt(sum/pcm.length),thr=Math.max(0.012,vadFloor*3.5)*(speaking?2.2:1);   // louder while Jarvis speaks (echo)
+  if(rms>thr){vadLoud++;vadQuiet=0}else{vadQuiet++;vadLoud=0;if(!vadOn)vadFloor=vadFloor*0.95+rms*0.05}
+  if(!vadOn){
+    pre.push(pcm.slice());if(pre.length>4)pre.shift();
+    if(vadLoud>=(speaking?3:2)){
+      vadOn=true;
+      if(speaking){turnDone=true;hush();playbackIdle()}   // talking over Jarvis cuts it off
+      startAct();pre.forEach(sendPcm);pre=[];relay({type:'note',what:'open mic: you started talking'});
+    }
+  }else{
+    sendPcm(pcm);
+    if(vadQuiet>=8){vadOn=false;pre=[];endAct();relay({type:'note',what:'open mic: you stopped talking'})}   // 0.8 s of quiet
+  }
+}
+window.callOpen=function(on){
+  openMic=!!on;vadOn=false;vadLoud=vadQuiet=0;pre=[];
+  if(!openMic&&muted)endAct();   // a turn this had open is closed, unless the talk key holds it
+  relay({type:'note',what:openMic?'open mic on':'open mic off'});
+};
 window.callMute=function(m){
   m=!!m;
   if(talkHold){  // hold to talk: down cuts the voice off and starts the turn, up ends it so the voice answers
     if(!m&&muted){
       turnDone=true;hush();playbackIdle();filled=0;   // pressing while Jarvis speaks interrupts it
-      send({realtimeInput:{activityStart:{}}});
+      vadOn=false;pre=[];startAct();
       relay({type:'note',what:'talk key down'});
     }else if(m&&!muted){
       if(filled){var part=pcm.slice(0,filled);filled=0;send({realtimeInput:{audio:{mimeType:'audio/pcm;rate=16000',data:b64(part.buffer)}}})}
-      send({realtimeInput:{activityEnd:{}}});
+      vadOn=false;vadLoud=vadQuiet=0;endAct();
       relay({type:'note',what:'talk key up: answer expected'});
     }
     muted=m;return;
@@ -127,7 +154,7 @@ async function connect(fresh){
   var s=new WebSocket(sess.ws_url+'?access_token='+encodeURIComponent(sess.token)),up=false;
   s.binaryType='arraybuffer';ws=s;
   setTimeout(function(){if(ws===s&&!up&&g===gen){try{s.close()}catch(x){}}},5000);   // a stalled connection is tried again
-  s.onopen=function(){s.send(JSON.stringify({setup:{model:sess.model,sessionResumption:handle?{handle:handle}:{}}}))};
+  s.onopen=function(){activityOn=vadOn=false;s.send(JSON.stringify({setup:{model:sess.model,sessionResumption:handle?{handle:handle}:{}}}))};
   s.onmessage=function(e){
     var m;try{m=JSON.parse(typeof e.data==='string'?e.data:new TextDecoder().decode(e.data))}catch(x){return}
     if(m.setupComplete!==undefined&&!up){
@@ -137,7 +164,7 @@ async function connect(fresh){
         // What was said with the wake word is the first request: jarvis.py hears it as said, and Gemini answers it.
         if(first){shownHeard=first;relay({type:'heard',text:first.slice(0,2000),startMs:0,endMs:now()});
           outbox.unshift({clientContent:{turns:[{role:'user',parts:[{text:first}]}],turnComplete:true}})}
-        else outbox.unshift({clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' The call has just connected. Greet the user in one short sentence.'}]}],turnComplete:true}});
+        else outbox.unshift({clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+(sess.greet||'The call has just connected. Greet the user in one short sentence.')}]}],turnComplete:true}});
       }
       return flush();
     }
@@ -184,6 +211,12 @@ function onMessage(m){
     if(!heldCalls.length)clearHeldTimers();
   }
   var calls=(m.toolCall&&m.toolCall.functionCalls)||[];
+  calls.filter(function(c){return c.name==='remember'}).forEach(function(c){   // a memory: kept at once, never spoken about
+    var fact=String((c.args&&c.args.fact)||'').replace(/\s+/g,' ').trim().slice(0,200);
+    if(fact)relay({type:'remember',fact:fact});
+    send2({tool:{id:c.id||'',name:'remember',text:'Noted.',epoch:epoch,scheduling:'SILENT'}});
+  });
+  calls=calls.filter(function(c){return c.name!=='remember'});
   if(calls.length){
     relay({type:'note',what:'Gemini: tool call received'});
     // jarvis.py reads the request from what it heard, so that goes first: Gemini may send the call before the words.
@@ -273,6 +306,7 @@ function apply(answer){
   (answer.commands||[]).forEach(function(command){
     if(!on)return;
     if(command.type==='close')return ended();
+    if(command.type==='open')return window.callOpen(!!command.on);   // Ctrl+Windows: continuous listening
     if(command.type==='mute')return window.callMute(!!command.on);   // Spidey's Ctrl+Q / Ctrl+Windows / dashboard button
     if(command.kind!=='thinking')working=false;
     var waiter=command.delegationId&&waiting[command.delegationId];
@@ -296,8 +330,8 @@ function send2(m){outbox.push(m);flush()}
 function wire(m){
   var t=m.tool;
   if(!t)return m;
-  return t.epoch===epoch&&!unknownCalls.has(t.id)?{toolResponse:{functionResponses:[{id:t.id,name:t.name,response:{result:t.text,scheduling:'WHEN_IDLE'}}]}}
-    :{clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+t.text}]}],turnComplete:true}};
+  return t.epoch===epoch&&!unknownCalls.has(t.id)?{toolResponse:{functionResponses:[{id:t.id,name:t.name,response:{result:t.text,scheduling:t.scheduling||'WHEN_IDLE'}}]}}
+    :{clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+t.text}]}],turnComplete:t.scheduling!=='SILENT'}};
 }
 // The voice is busy while its audio is still scheduled to play (plus a short grace between chunks). Gemini can keep its
 // turn open for ten seconds after it stopped speaking, so waiting for the turn to end would hold an answer back.
@@ -321,7 +355,7 @@ function onMic(f){
     var v=Math.max(-1,Math.min(1,f[i]));pcm[filled++]=v<0?v*0x8000:v*0x7fff;
     if(filled<pcm.length)continue;
     filled=0;  // about 100 ms of 16 kHz audio per message
-    if(!muted)send({realtimeInput:{audio:{mimeType:'audio/pcm;rate=16000',data:b64(pcm.buffer)}}});
+    if(!muted)sendPcm(pcm);else if(talkHold&&openMic)vadChunk();
     if(speaking&&analyser){analyser.getByteTimeDomainData(scope);var sum=0;for(var k=0;k<scope.length;k++)sum+=Math.abs(scope[k]-128);level=Math.min(1,sum/scope.length/22)}
   }
 }

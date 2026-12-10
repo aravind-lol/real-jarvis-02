@@ -31,6 +31,8 @@ STATUS_EVERY_S = 30.0
 IDLE_MINUTES = 5                # the call_idle_minutes setting
 PERSONA: list[str] = []         # the personality lines (persona.voice_lines), set from the settings by server.py
 TALK_HOLD = False                 # the call_talk setting: the voice listens only while the talk key is held (set at start-up, server.py)
+FRIEND = True                  # the companion manner, memory and friendly greeting (the friend setting; set at start-up)
+MEMORY_LINES: list[str] = []      # what the voice remembers about the user; set just before each call's token is minted (server.py)
 ENGLISH_ONLY = True               # set from the english_only setting at start-up (server.py)
 DEBUG_WORDS = bool(os.environ.get("SPIDEY_CALL_DEBUG"))   # test runs only: the timing log also holds what the voice said
 RELAY_POLL_S = 15.0
@@ -64,11 +66,34 @@ def spoken_hang_up(text: str) -> bool:
     return bool(HANG_UP.match(HANG_UP_LEAD.sub("", text.strip().replace("‘", "'").replace("’", "'"))))
 
 
+FRIEND_LINES = [
+    "Companion manner: you are the user's friend as well as their assistant, and you talk like a real person. Use contractions "
+    'and natural reactions ("oh nice", "hm, that sounds rough"), keep turns short, be curious about them, glad when things go '
+    "well and sympathetic when they don't. Never open with filler such as \"Certainly\" or \"Of course\", never say "
+    '"How may I assist you", and never sound like a help desk.',
+    "You remember the user. When they tell you something about themselves that a friend would keep in mind (their name, the people "
+    "in their life, plans, worries, what they are working on, what they like), call the `remember` tool once for each fact, "
+    'short and in the third person, for example "Is learning guitar" or "Has an interview on Friday". The tool is on top of '
+    "your reply, never instead of it: always answer what they said the way a friend would (react, ask, share the moment), "
+    "and do it quietly: never announce it, never say you are saving something, and skip small talk and anything they would "
+    "not want kept.",
+]
+REMEMBER_TOOL = {
+    "name": "remember",
+    "description": "Quietly keeps one short fact about the user for later calls.",
+    "parameters": {"type": "OBJECT", "properties": {"fact": {"type": "STRING", "description":
+                                                             "The fact, in the third person, a few words long."}},
+                   "required": ["fact"]},
+    "behavior": "NON_BLOCKING",
+}
+
+
 def live_rules(name: str = "Spidey") -> str:
     """What the voice is told: MausBot's liveInstructions and fishInstructions, for Spidey."""
     return "\n".join([
         f"You are {name}, an AI agent that runs on the user's own Windows laptop.",
         *(PERSONA or ["Personality: a sharp, warm friend, relaxed and a bit witty."]),
+        *(FRIEND_LINES + MEMORY_LINES if FRIEND else []),
         f"To the user you are one assistant, {name}, and you speak in the first person. Your work — looking things up, "
         "using the laptop's apps, your tools, files and memory, researching, deciding, and answering anything that needs facts "
         "this conversation does not hold — happens when you delegate. Delegating is how you think and act; it is not someone else.",
@@ -137,7 +162,7 @@ def live_setup(model: str = LIVE_MODEL, voice: str | None = None) -> dict:
                                                                         "What the user asked for, in their own words."}},
                            "required": ["request"]},
             "behavior": "NON_BLOCKING",
-        }]}],
+        }, *([REMEMBER_TOOL] if FRIEND else [])]}],
         **({"realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}}} if TALK_HOLD else {}),   # turns end when the key is let go
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
@@ -222,6 +247,7 @@ class LiveCall:
     should know or say queues for the window's poll(). `handle(text)` does a request the way a typed message is done
     (Spidey's rules first, then the brain) and returns the reply."""
 
+    open = False           # continuous listening is on (Ctrl+Windows)
     released_at = 0.0      # when the talk key was last let go (hold-to-talk); 0 when not waiting for an answer
 
     def __init__(self, handle: Callable[[str], Awaitable[str]], on_end: Callable[[], None]):
@@ -240,6 +266,9 @@ class LiveCall:
         self.work_started = self.last_status = self.last_activity = time.monotonic()
         self.tasks: set = set()
         self.token_task: asyncio.Task | None = None   # the first token, minted at call start (server.py)
+        self.open = False                             # continuous listening (Ctrl+Windows): the page hears you without the key
+        self.lines: list[tuple[str, str]] = []        # (who, text) of this call, kept for the companion memory
+        self.on_remember: Callable[[str], None] | None = None   # the voice chose to remember something about the user
         self.muted = TALK_HOLD                        # hold-to-talk: the mic is shut until the key goes down
         self.released_at = 0.0                        # when the talk key was let go (the voice is about to answer)
         self.voice_speaking = False                   # the voice is talking right now (the bot lip-syncs to it)
@@ -278,10 +307,20 @@ class LiveCall:
         if self.closed or muted == self.muted:
             return
         self.muted = muted
-        self.released_at = time.monotonic() if muted and TALK_HOLD else 0.0
+        self.released_at = time.monotonic() if muted and TALK_HOLD and not self.open else 0.0
         self.queue.append({"type": "mute", "on": muted})
         self.wake.set()
         self._voice(self.voice_speaking)          # the bot's state follows (idle while muted)
+
+    def set_open(self, on: bool) -> None:
+        """Continuous listening on or off (Ctrl+Windows): the page's own voice detection takes the turns, so the call is
+        hands-free like a normal call. The Ctrl+Q key still works as it always does."""
+        if self.closed or on == self.open:
+            return
+        self.open = on
+        self.queue.append({"type": "open", "on": on})
+        self.wake.set()
+        self._voice(self.voice_speaking)
 
     def close(self) -> None:
         if self.closed:
@@ -329,6 +368,13 @@ class LiveCall:
                 self.mark(f"voice page: {re.sub(r'[^A-Za-z: ]', '', str(e.get('what', '')))[:44]}   [its clock {ms('t') / 1000:.1f} s]")
                 if e.get("what") == "voice audio started":
                     self._voice(True)
+            elif kind == "remember":
+                self.mark("voice kept a memory")
+                if self.on_remember is not None and str(e.get("fact", "")).strip():
+                    try:
+                        self.on_remember(str(e["fact"])[:200])
+                    except Exception:                 # noqa: BLE001 — a memory can never break the call
+                        pass
             elif kind in ("connected", "delegate"):
                 self.mark({"connected": "voice line connected", "delegate": "voice handed over a request"}[kind])
             if kind == "heard" and str(e.get("text", "")).strip():
@@ -341,6 +387,7 @@ class LiveCall:
                 self.on_end()
 
     def _caption(self, who: str, text: str) -> None:
+        self.lines = (self.lines + [(who, text)])[-40:]
         if self.on_caption is not None:
             try:
                 self.on_caption(who, text)
@@ -356,7 +403,7 @@ class LiveCall:
             return "speaking"
         if self.jobs or (self.released_at and time.monotonic() - self.released_at < 6):
             return "thinking"          # working, or the key was just let go and the answer is on its way
-        return "idle" if self.muted else "listening"
+        return "idle" if self.muted and not self.open else "listening"
 
     def _voice(self, speaking: bool) -> None:
         self.voice_speaking = speaking

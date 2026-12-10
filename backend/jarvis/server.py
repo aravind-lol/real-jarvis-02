@@ -32,6 +32,7 @@ from .cloud import CloudSTT, CloudTTS, groq_key
 from .config import DATA_DIR, ROOT, Settings, api_token
 from .conversation import speakable
 from .engine import Engine
+from .friend import Friend
 from .livecall import LiveCall, gemini_key, live_token
 from .mausbot import MausBot, bot_names, team_from_env
 from .mausbot_app import MausBotApp
@@ -80,6 +81,7 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
     tts = tts or LazyTTS(settings.get("tts_voice"), settings.get("speaking_rate"))
     vad_factory = vad_factory or SileroVAD
     S.reminders = Reminders(DATA_DIR / "reminders.json")
+    S.friend = Friend(DATA_DIR / "friend.json")     # what the call's voice remembers about you
     # One gate for every click, key and typed character (in any app and in JARVIS's Edge), one secret-free action log.
     S.audit = Audit(DATA_DIR / "actions.log")
     S.gate = Gate(settings, S.audit)
@@ -216,7 +218,7 @@ async def lifespan(app: FastAPI):
             S.gate.kill()                                  # first: the latch never waits for the event loop
             loop.call_soon_threadsafe(S.engine.kill)
             if _call_any_on():                           # and the call stops listening too
-                asyncio.run_coroutine_threadsafe(_call_mute("mute"), loop)
+                asyncio.run_coroutine_threadsafe(_call_mute("silence"), loop)
         S.kill_switch = KillSwitch(S.settings.get("kill_hotkey") or KillSwitch.DEFAULT, on_kill_chord).start()
         S.engine.emit({"type": "kill_hotkey", "combo": S.kill_switch.active, "error": S.kill_switch.error,
                        "fallback": S.kill_switch.fallback_used})
@@ -687,7 +689,7 @@ async def patch_settings(body: SettingsIn):
     tel = ch.get("telephony", {})
     if "sip_lan_enabled" in tel:
         await (S.tel.enable_sip_lan() if tel["sip_lan_enabled"] else S.tel.disable_sip_lan())
-    if {"persona", "persona_notes", "address_as", "reply_length", "live_voice", "call_idle_minutes", "english_only", "call_talk"} & set(ch):
+    if {"persona", "persona_notes", "address_as", "reply_length", "live_voice", "call_idle_minutes", "english_only", "call_talk", "friend"} & set(ch):
         _apply_call_settings()                              # the next call and the next request use them
     S.engine.emit({"type": "settings", "settings": new})
     if pending:
@@ -1121,10 +1123,17 @@ async def _call_mute(action: str) -> None:
     """Mute, unmute or flip the call's microphone, and keep Spidey's view of it in step."""
     live = getattr(S, "live", None)
     if live is not None:                            # Spidey's own call: the hidden window's microphone is told
-        live.set_muted({"mute": True, "unmute": False}.get(action, not live.muted))
-        S.engine.emit({"type": "live", "on": True, "muted": live.muted})
+        from . import livecall as lc
+        if action == "mutetoggle" and lc.TALK_HOLD:  # Ctrl+Windows: continuous listening on / off; Ctrl+Q is untouched
+            live.set_open(not live.open)
+        elif action == "silence":                    # the kill switch: nothing listens any more
+            live.set_muted(True)
+            live.set_open(False)
+        else:
+            live.set_muted({"mute": True, "unmute": False}.get(action, not live.muted))
+        S.engine.emit({"type": "live", "on": True, "muted": _call_muted(), "open": live.open})
         return
-    out = await asyncio.to_thread(_mausbot_call_script, action)
+    out = await asyncio.to_thread(_mausbot_call_script, "mute" if action == "silence" else action)
     if out.get("error"):
         S.engine.emit({"type": "error", "message": f"MausBot call: {out['error']}"})
         return
@@ -1139,6 +1148,7 @@ def _apply_call_settings() -> None:
     lc.PERSONA = persona.voice_lines(S.settings)
     lc.VOICE = persona.voice_name(S.settings)
     lc.TALK_HOLD = S.settings.get("call_talk") != "open"   # hold Ctrl+Q to talk by default
+    lc.FRIEND = S.settings.get("friend") is not False   # a friend with a memory, by default
     lc.IDLE_MINUTES = max(1, int(S.settings.get("call_idle_minutes") or 5))
     mb.STYLE = persona.brain_hint(S.settings)
 
@@ -1150,7 +1160,7 @@ def _call_any_on() -> bool:
 
 def _call_muted() -> bool:
     live = getattr(S, "live", None)
-    return bool(live.muted) if live is not None else bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False))
+    return bool(live.muted and not live.open) if live is not None else bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False))
 
 
 def _call_state() -> str | None:
@@ -1299,6 +1309,7 @@ async def _live_switch(on: bool) -> str:
     S.live = LiveCall(_live_handle, _live_end)
     S.live.on_caption = _on_live_caption
     S.live.on_voice = _on_live_voice
+    S.live.on_remember = S.friend.remember
     S.live.mark("start requested")
     S.live.token_task = asyncio.get_running_loop().create_task(_mint_token(S.live))   # ready before the window is
     S.engine.conversation.warm_soon()               # and so is the MausBot thread, while the call connects
@@ -1322,7 +1333,9 @@ def _on_live_voice(speaking: bool) -> None:
 
 async def _mint_token(call: LiveCall) -> dict:
     from . import livecall as lc
-    token = {**await live_token(gemini_key()), "session": call.id, "talk": "hold" if lc.TALK_HOLD else "open"}
+    lc.MEMORY_LINES = S.friend.context_lines() if lc.FRIEND else []   # read by live_setup() as the token is made
+    token = {**await live_token(gemini_key()), "session": call.id, "talk": "hold" if lc.TALK_HOLD else "open",
+             "greet": S.friend.greeting() if lc.FRIEND else ""}
     call.mark("token received from Google")
     return token
 
@@ -1333,6 +1346,9 @@ def _live_end() -> None:
         return
     if call.token_task is not None:
         call.token_task.cancel()
+    from . import livecall as lc
+    if lc.FRIEND:
+        S.friend.end_call(call.lines)            # the conversation is folded into what the voice remembers
     call.close()
     try:                                            # when each step happened: timings only, never what was said
         with (DATA_DIR / "live-timing.log").open("a", encoding="utf-8") as f:

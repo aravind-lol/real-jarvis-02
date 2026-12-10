@@ -18,7 +18,8 @@ def test_hang_up_only_on_a_whole_request(text, hang):
     assert livecall.spoken_hang_up(text) is hang
 
 
-def test_the_voice_gets_only_the_delegate_tool_and_the_policy():
+def test_the_voice_gets_only_the_delegate_tool_and_the_policy(monkeypatch):
+    monkeypatch.setattr(livecall, "FRIEND", False)           # the friend layer adds one more tool, `remember` (test_friend.py)
     setup = livecall.live_setup()
     assert [f["name"] for f in setup["tools"][0]["functionDeclarations"]] == ["delegate"]
     rules = setup["systemInstruction"]["parts"][0]["text"]
