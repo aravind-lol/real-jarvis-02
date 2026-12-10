@@ -37,6 +37,10 @@ if ($backend.Count -gt 0 -or $listening) {
   # a live call's Brave window (its own profile, so no other Brave window is touched)
   Get-CimInstance Win32_Process -Filter "Name='brave.exe'" | Where-Object { $_.CommandLine -match 'brave-call' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  # MausBot's window back as it was if a call had it parked in the corner (the call itself is left running)
+  if (Test-Path (Join-Path $env:TEMP "spidey-mausbot-window.json")) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "backend\jarvis\mausbot_call.ps1") -Action restore | Out-Null
+  }
 } else {
   Write-Log "start"
   & (Join-Path $Root "launch.ps1")

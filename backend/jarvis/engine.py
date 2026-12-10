@@ -120,7 +120,9 @@ class Engine:
         self.live_call = None          # set by the server: async (on: bool) -> what to say (livecall.py)
         self.thread_save = None        # set by the server: remembers the MausBot thread across restarts
         self.say_hook = None           # set by the server during a live call: takes unprompted lines instead of the speaker
+        self.live_state = None         # set by the server: () -> whether a live call is on
         self.show_brain = None         # set by the server: brings the MausBot window to the front (for approvals)
+        self.mausbot_ready = lambda: False   # set by the server: MausBot is installed and running (or starting)
         self.team: dict = {}           # set by the server: other MausBot bots Spidey hands work to, by name
         self.team_names: list[str] = []
         self.conversation = Conversation(settings, brain, tools, "local")
@@ -274,8 +276,12 @@ class Engine:
         self.emit({"type": "mic", "listening": False})
 
     def listen_once(self) -> None:
-        """Global hotkey: stop talking, beep, and catch the next sentence (ends by itself when you stop speaking)."""
+        """Global hotkey: stop talking, beep, and catch the next sentence (ends by itself when you stop speaking).
+        With voice_live on (and a Gemini key) it's a call button instead: press to call, press again to hang up."""
         self.interrupt()
+        if self._live_ready():
+            self._toggle_call()
+            return
         if not self.voice_on():
             self.emit({"type": "open_chat"})   # chat mode: the floating bot opens its typing bar instead
             return
@@ -729,6 +735,30 @@ class Engine:
         self.stop_listening()
         self._set_state("idle")
         self.emit({"type": "emergency_stop"})
+
+    @property
+    def live_on(self) -> bool:
+        return bool(self.live_state and self.live_state())
+
+    def _live_ready(self) -> bool:
+        from .livecall import gemini_key
+        if not (self.settings.get("voice_live") and self.live_call and self.voice_on()):
+            return False                                          # chat mode: the hotkey opens the typing bar
+        if self.settings.get("live_via") == "mausbot":             # MausBot's own call needs no key here, but
+            return bool(self.mausbot_ready())                     # MausBot; without it the hotkey just listens
+        return bool(gemini_key())
+
+    def _toggle_call(self) -> None:
+        """Start a live call, or end the one that's on (the call window owns the microphone while it's on)."""
+        on = not self.live_on
+
+        async def go() -> None:
+            try:
+                await self.live_call(on)
+            except Exception as exc:                  # noqa: BLE001 — say why instead of failing silently
+                self.emit({"type": "error", "message": f"Live call: {type(exc).__name__}: {exc}"})
+        loop = self.loop or asyncio.get_event_loop()
+        loop.call_soon_threadsafe(lambda: loop.create_task(go()))
 
     def new_conversation(self) -> None:
         self.interrupt()

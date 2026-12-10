@@ -102,3 +102,51 @@ nav { display: flex; gap: 6px; margin: 14px 0; overflow-x: auto; }
 .callhead { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; }
 .recent { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .recent li { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* ---------------- Jarvis control room ---------------- */
+.jv { display: grid; gap: 14px; grid-template-columns: 320px minmax(0, 1fr) 280px; align-items: start; }
+.jv-side { display: flex; flex-direction: column; gap: 14px; }
+@media (max-width: 1100px) { .jv { grid-template-columns: 1fr 1fr; } .jv-side { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; } }
+@media (max-width: 720px) { .jv, .jv-side { grid-template-columns: 1fr; } }
+.jv-call { display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center; }
+.jv-ring { --c: #3b4a5e; width: 148px; height: 148px; border-radius: 50%; display: grid; place-items: center; margin-top: 6px;
+  background: radial-gradient(circle at 50% 38%, color-mix(in srgb, var(--c) 26%, var(--panel)) 0, var(--panel) 70%);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--c) 70%, transparent), 0 0 38px color-mix(in srgb, var(--c) 30%, transparent);
+  transition: box-shadow .3s, background .3s; }
+.jv-ring span { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: .5px; }
+.jv-ring.off span, .jv-ring.connecting span { font-size: 15px; color: var(--muted); font-weight: 500; }
+.jv-ring.live { --c: var(--ok); } .jv-ring.muted { --c: var(--bad); } .jv-ring.connecting { --c: var(--warn); animation: jv-breathe 1.6s ease-in-out infinite; }
+@keyframes jv-breathe { 50% { box-shadow: inset 0 0 0 2px var(--c), 0 0 52px color-mix(in srgb, var(--c) 45%, transparent); } }
+.jv-call-head h2 { justify-content: center; margin-bottom: 4px; font-size: 17px; }
+.jv-phase { margin: 0; color: var(--muted); font-size: 13px; }
+.jv-phase.live { color: var(--ok); } .jv-phase.muted { color: var(--bad); } .jv-phase.connecting { color: var(--warn); }
+.jv-actions { display: flex; gap: 8px; width: 100%; }
+.jv-btn { flex: 1; padding: 10px 14px; font-weight: 600; transition: transform .15s, border-color .15s, background .15s; }
+.jv-btn:hover:not(:disabled) { transform: translateY(-1px); }
+.jv-btn:active:not(:disabled) { transform: translateY(0) scale(.98); }
+.jv-keys { list-style: none; margin: 0; padding: 12px 0 0; width: 100%; border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--muted); text-align: left; }
+.jv-keys li { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+.jv-keys span { color: var(--text); white-space: nowrap; } .jv-keys kbd { margin: 0 2px; }
+
+.jv-captions { display: flex; flex-direction: column; height: 70vh; min-height: 440px; }
+.jv-log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-top: 12px; padding-right: 4px; }
+.jv-line { max-width: 82%; padding: 9px 12px; border-radius: 12px; animation: jv-in .25s ease-out; }
+.jv-line p { margin: 2px 0 0; }
+.jv-line .who { font-size: 11px; color: var(--muted); letter-spacing: .3px; }
+.jv-line.you { align-self: flex-end; background: #0f2a3d; border-bottom-right-radius: 4px; }
+.jv-line.bot { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+.jv-step { align-self: flex-start; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); padding-left: 4px; }
+.jv-step i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+@keyframes jv-in { from { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .jv-line, .jv-ring { animation: none !important; } .jv-btn { transition: none; } }
+
+.jv-jobs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.jv-jobs li { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.jv-jobs b { display: block; font-weight: 500; } .jv-jobs small { color: var(--muted); font-size: 12px; }
+.jv-tag { font-size: 11px; padding: 3px 8px; border-radius: 999px; white-space: nowrap; border: 1px solid; }
+.jv-tag.run { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+.jv-tag.ask { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
+.jv-facts { display: grid; grid-template-columns: auto 1fr; gap: 8px 14px; margin: 0; font-size: 13px; }
+.jv-facts dt { color: var(--muted); } .jv-facts dd { margin: 0; text-align: right; }
+.jv-facts dd.ok { color: var(--ok); } .jv-facts dd.warn { color: var(--warn); } .jv-facts dd.bad { color: var(--bad); }

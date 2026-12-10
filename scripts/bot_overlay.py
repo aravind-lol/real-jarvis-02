@@ -415,6 +415,8 @@ class Link(threading.Thread):
         self.token = _token()
         self.events: queue.Queue = queue.Queue()      # transcripts and send errors, handled on the Tk thread
         self.cloud_reason = ""                        # why not: "starting" while MausBot comes up in the background
+        self.live, self.live_name = False, "Jarvis"   # a live call is on (Spidey's or MausBot's own), and with whom
+        self.live_muted = False                       # the call's microphone is muted (Ctrl+A let go, or Ctrl+Windows)
         self.cloud: bool | None = None                # JARVIS's brain, MausBot: answering (True), not reachable (False), unknown
         self.edge_media: dict = {}                    # what JARVIS's Edge is playing: {"playing", "title"}
         self.spotify: str | None = None               # the Spotify app's window title (see spotify_title)
@@ -470,7 +472,7 @@ class Link(threading.Thread):
                             self.io_mode = ev.get("mode", self.io_mode)
                             self.events.put(ev)
                         elif kind in ("transcript", "confirm", "open_chat", "show_panel", "conversation", "board",
-                                      "board_close"):
+                                      "board_close", "call_caption", "call_note"):
                             self.events.put(ev)
                         elif kind == "tv":
                             self.tv_on = bool(ev.get("on"))
@@ -519,6 +521,8 @@ class Link(threading.Thread):
                         info = json.loads(r.read())
                     self.cloud, self.edge_media = bool(info.get("cloud")), info.get("media") or {}
                     self.cloud_reason = str(info.get("cloud_reason") or "")
+                    self.live, self.live_name = bool(info.get("live")), str(info.get("live_name") or "Jarvis")
+                    self.live_muted = bool(info.get("live_muted"))
                     self.io_mode = info.get("io_mode", self.io_mode)
                     self.killed = bool(info.get("killed", self.killed))
                     self.kill_chord = str(info.get("kill_hotkey") or self.kill_chord)
@@ -1212,6 +1216,22 @@ class Bot:
                 self.poke()
                 self.react("nod")
                 self.show_bubble("Okay, I'm back.", hide_after=3)
+            elif ev.get("type") == "call_caption":              # MausBot's call: what you asked, its answer, its steps
+                self.poke()
+                who, text = str(ev.get("who", "")), str(ev.get("text", "")).strip()
+                if who == "you":
+                    self.show_bubble(f"You: {text[:300]}", hide_after=4)
+                elif who == "step":
+                    if time.monotonic() >= getattr(self, "_answer_until", 0):   # never over an answer being read
+                        self.show_bubble(f"\u2026 {text[:120]}", hide_after=3)
+                elif text:
+                    self.react("nod")
+                    hold = max(6, min(30, len(text) / 15))
+                    self._answer_until = time.monotonic() + hold + len(text) / 40   # typing time + reading time
+                    self.show_bubble(text, typed=True, hide_after=hold)
+            elif ev.get("type") == "call_note":                 # during a call: Spidey's own news, shown not spoken
+                self.poke()
+                self.show_bubble(str(ev.get("text", ""))[:400], hide_after=7)
             elif ev.get("type") == "send_error":
                 self.chat_active = False
                 self.show_bubble("Hmm, that didn't reach my brain. Try again in a moment?", hide_after=6)
@@ -1915,6 +1935,9 @@ class Bot:
                           lambda: self.show_bubble(("Playing: " if playing else "Paused: ") + title, hide_after=4)))
             items.append(("pp", GLYPH["pause" if playing else "play"], "", ACCENT, lambda: self._media("playpause")))
             items.append(("next", GLYPH["next"], "", ACCENT, lambda: self._media("next")))
+        if self.status.online and self.status.live:      # on a call: says so; a click hangs up
+            items.insert(0, ("call", GLYPH["speak"], f"On call with {self.status.live_name}" + (" · muted" if self.status.live_muted else ""), ACCENT,
+                             lambda: self.status.post("/api/live/end")))
         if (items or self.hovered) and self.status.online and self.status.cloud is not None:
             cloud = self.status.cloud
             items.insert(0, ("brain", GLYPH["cloud" if cloud else "local"], "", HINT if cloud else ACCENT, lambda: self.show_bubble(

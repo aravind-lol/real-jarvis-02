@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, connect, CallInfo, EngineState, Latency, Settings, TelephonyStatus } from "./api";
+import JarvisPanel from "./Jarvis";
 
 interface Line { role: "user" | "assistant" | "heard" | "ignored" | "system"; text: string; meta?: string }
 
@@ -22,8 +23,8 @@ export default function App() {
   const [brainReady, setBrainReady] = useState(false);
   const [brainApp, setBrainApp] = useState("");
   const [error, setError] = useState("");
-  type Tab = "voice" | "calls" | "history" | "settings";
-  const [tab, setTabState] = useState<Tab>(() => (["voice", "calls", "history", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "voice") as Tab);
+  type Tab = "jarvis" | "voice" | "calls" | "history" | "settings";
+  const [tab, setTabState] = useState<Tab>(() => (["jarvis", "voice", "calls", "history", "settings"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "jarvis") as Tab);
   const setTab = (t: Tab) => { setTabState(t); history.replaceState(null, "", `#${t}`); };
 
   const push = useCallback((l: Line) => setLines((prev) => [...prev.slice(-200), l]), []);
@@ -85,7 +86,7 @@ export default function App() {
   return (
     <div className="app">
       <header>
-        <div className="brand"><span className={`dot ${online ? "ok" : "bad"}`} /> Spidey</div>
+        <div className="brand"><span className={`dot ${online ? "ok" : "bad"}`} /> Jarvis</div>
         <div className="badges">
           <span className="badge">LOCAL AUDIO</span>
           <span className={`badge ${brainReady && ["", "ready"].includes(brainApp) ? "ok" : "warn"}`}>{!brainReady ? "MausBot not set up" : brainApp === "starting" ? "MausBot starting…" :
@@ -100,13 +101,14 @@ export default function App() {
       {error && <div className="error" onClick={() => setError("")}>{error}</div>}
 
       <nav>
-        {(["voice", "calls", "history", "settings"] as const).map((t) => (
+        {(["jarvis", "voice", "calls", "history", "settings"] as const).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
-            {{ voice: "Voice", calls: "Calls", history: "History", settings: "Settings" }[t]}
+            {{ jarvis: "Jarvis", voice: "Spidey voice", calls: "Phone", history: "History", settings: "Settings" }[t]}
           </button>
         ))}
       </nav>
 
+      {tab === "jarvis" && <JarvisPanel brainApp={brainApp} brainReady={brainReady} />}
       {tab === "voice" && settings && (
         <VoicePanel state={state} listening={listening} level={level} lines={lines} settings={settings}
           latency={latency} median={median} confirmPrompt={confirmPrompt} choices={choices} update={update} push={push}

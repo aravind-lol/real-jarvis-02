@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import queue
 import threading
 from typing import Callable
 
@@ -168,3 +169,179 @@ class KeyTap:
     def stop(self) -> None:
         if self._thread_id:
             ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+
+
+VK_CONTROL_KEYS = {0x11, 0xA2, 0xA3}               # Ctrl, Left Ctrl, Right Ctrl
+VK_WIN_KEYS = {0x5B, 0x5C}                         # Left / Right Windows key
+VK_SHIFT, VK_ALT, VK_CTRL = 0x10, 0x12, 0x11
+VK_MODIFIERS = {0x10, 0x12, 0xA0, 0xA1, 0xA4, 0xA5, 0x14}   # Shift, Alt (left/right), Caps Lock
+VK_NEVER_EAT = VK_MODIFIERS | {0x08, 0x13}                 # and Backspace / Pause: the kill chord always gets through
+VK_A = 0x41
+
+
+def _held(vk: int) -> bool:
+    """Whether a key is physically down right now (Windows' own view, not our tracking)."""
+    return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+class CallKeys:
+    """The call's two keyboard controls, watched with a low-level hook (RegisterHotKey can't see a key being let go,
+    and can't take Ctrl+Windows on its own). They act only while `active()` says a call is on; otherwise every key
+    is left alone:
+      - hold Ctrl+A: `talk(True)` when it goes down, `talk(False)` when A or Ctrl is let go (push-to-talk). Only
+        watched, never blocked, so Ctrl+A still selects all. Not with Shift or Alt (Ctrl+Shift+A, AltGr letters);
+      - hold Ctrl, tap Windows: `toggle()` (mute on / off). That Windows key press is kept from Windows, so Start
+        doesn't open; so is any ordinary key pressed with it (keys already held, and Shift / Alt, always pass).
+    Nothing is ever sent. Keys typed by programs are ignored. The callbacks run one at a time, in order, on one
+    worker thread, so a quick tap can never run 'let go' before 'pressed'."""
+
+    def __init__(self, talk: Callable[[bool], None], toggle: Callable[[], None],
+                 active: Callable[[], bool] = lambda: True, held: Callable[[int], bool] | None = _held):
+        self.talk, self.toggle, self.active_now, self._held = talk, toggle, active, held
+        self.active, self.error = False, ""
+        self._ctrl = self._talking = False
+        self._win_eaten = False                          # a Windows key press taken for the toggle
+        self._chord = False                              # Ctrl then Windows down, nothing else pressed yet
+        self._eaten: set[int] = set()                    # keys pressed while that Windows key was down
+        self._down: set[int] = set()                     # every key down right now (as the hook saw it)
+        self._before: set[int] = set()                   # keys already down when the Windows key was taken
+        self._jobs: "queue.Queue" = queue.Queue()
+        self._thread_id = 0
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="jarvis-callkeys")
+        self._worker = threading.Thread(target=self._work, daemon=True, name="jarvis-callkeys-work")
+
+    def start(self) -> "CallKeys":
+        self._worker.start()
+        self._thread.start()
+        self._ready.wait(3)
+        return self
+
+    def _work(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            fn, args = job
+            _quiet(fn, *args)
+
+    def _fire(self, fn, *args) -> None:
+        self._jobs.put((fn, args))                       # the hook must return at once; the worker keeps the order
+
+    def _phys(self, vk: int) -> bool | None:
+        return self._held(vk) if self._held else None
+
+    def _reset(self) -> None:
+        """Ctrl's key-up never came (Ctrl+Alt+Del, Win+L, a UAC prompt took it): start clean."""
+        self._ctrl = False
+        self._end_talk()
+        self._chord = self._win_eaten = False
+        self._eaten.clear()
+
+    def _on_key(self, msg: int, vk: int) -> bool:
+        """One key event; True means keep it from Windows and the app."""
+        down, up = msg in _KEY_DOWN, msg in _KEY_UP
+        repeat = down and vk in self._down
+        if down:
+            self._down.add(vk)
+        elif up:
+            self._down.discard(vk)
+        if self._ctrl and vk not in VK_CONTROL_KEYS and self._phys(VK_CTRL) is False:
+            self._reset()
+        if self._win_eaten and vk not in VK_WIN_KEYS and self._phys(0x5B) is False and self._phys(0x5C) is False:
+            self._win_eaten = self._chord = False            # the Windows key-up went missing
+            self._eaten.clear()
+        if vk in VK_CONTROL_KEYS:
+            if down:
+                self._ctrl = True
+            elif up:
+                self._ctrl = False
+                self._end_talk()
+                self._end_chord()
+            return False                                 # Ctrl itself always passes
+        if vk in VK_WIN_KEYS:
+            if down and self._win_eaten:
+                return True                              # its auto-repeat
+            if down and self._ctrl and not self._talking and self.active_now() and \
+                    not self._phys(VK_SHIFT) and not self._phys(VK_ALT):
+                self._win_eaten = self._chord = True
+                self._before = self._down - {vk}
+                return True
+            if up and self._win_eaten:
+                self._win_eaten = False
+                self._end_chord()
+                return True
+            return False
+        if self._win_eaten and down:
+            if repeat or vk in self._before or vk in VK_NEVER_EAT:
+                self._chord = False                      # not the toggle, but this key is Windows' / the app's
+                return False
+            self._chord = False                          # Ctrl+Windows+something: not the toggle
+            self._eaten.add(vk)
+            return True
+        if up and vk in self._eaten:
+            self._eaten.discard(vk)
+            return True
+        if vk == VK_A:
+            if down and not repeat and self._ctrl and not self._talking and self.active_now() and \
+                    not self._phys(VK_SHIFT) and not self._phys(VK_ALT):
+                self._talking = True
+                self._fire(self.talk, True)
+            elif up:
+                self._end_talk()
+        return False
+
+    def _end_talk(self) -> None:
+        if self._talking:
+            self._talking = False
+            self._fire(self.talk, False)
+
+    def _end_chord(self) -> None:
+        if self._chord:
+            self._chord = False
+            self._fire(self.toggle)
+
+    def _run(self) -> None:
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+        self._thread_id = kernel32.GetCurrentThreadId()
+        proc_t = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+        user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, proc_t, wt.HINSTANCE, wt.DWORD]
+        user32.SetWindowsHookExW.restype = wt.HHOOK
+        kernel32.GetModuleHandleW.restype = wt.HMODULE
+
+        def hook(code, wparam, lparam):
+            if code == 0:
+                k = ctypes.cast(lparam, ctypes.POINTER(_KBD)).contents
+                if not k.flags & _LLKHF_INJECTED:
+                    try:
+                        if self._on_key(wparam, k.vkCode):
+                            return 1
+                    except Exception:
+                        pass                             # a fault here must never take the keyboard with it
+            return user32.CallNextHookEx(None, code, wparam, lparam)
+
+        self._proc = proc_t(hook)
+        handle = user32.SetWindowsHookExW(_WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
+        self.active = bool(handle)
+        self.error = "" if handle else f"keyboard hook refused (error {kernel32.GetLastError()})"
+        self._ready.set()
+        if not handle:
+            return
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            pass
+        user32.UnhookWindowsHookEx(handle)
+
+    def stop(self) -> None:
+        self._jobs.put(None)
+        if self._thread_id:
+            ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+
+
+def _quiet(fn, *args) -> None:
+    try:
+        fn(*args)
+    except Exception:
+        pass

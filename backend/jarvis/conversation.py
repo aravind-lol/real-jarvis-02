@@ -1767,12 +1767,19 @@ class Conversation:
         async def follow():
             end = time.monotonic() + FOLLOW_S
             try:
+                misses = 0
                 while time.monotonic() < end:
                     await asyncio.sleep(3)
                     reply = await brain.follow(thread)
                     job = self.jobs.get(thread)
                     if job is None:
                         return
+                    if reply.state in ("offline", "error"):       # MausBot restarting or a blip: keep following
+                        misses += 1
+                        if misses < 10:
+                            continue
+                        break
+                    misses = 0
                     if reply.state in ("working", "needs_approval"):
                         if reply.state == "needs_approval" and not job["told"] and self.say_later:
                             who = f"{job['bot']} needs" if job.get("bot") else "I need"
@@ -1792,7 +1799,14 @@ class Conversation:
                         self._log("assistant", said)
                         if self.say_later:
                             self.say_later(said)
-                    return
+                        return
+                    if reply.state == "done":
+                        return                            # finished with nothing to say
+                    break
+                job = self.jobs.get(thread)
+                if job is not None and self.say_later:     # gave up: say so rather than go quiet
+                    who = job.get("bot") or "I"
+                    self.say_later(f"{who} lost track of {job['topic']}, sir. The MausBot window has where it got to.")
             finally:
                 if self.jobs.pop(thread, None) is not None:
                     self._jobs_changed()
@@ -1819,6 +1833,17 @@ class Conversation:
 
         if self.typing is not None and self.tools:  # typing mode: this is text to type, not a command
             async for s in self._typing_turn(user_text):
+                yield s
+            return
+        if self.settings.get("brain_direct") and self.channel == "local":
+            # straight to MausBot, as in its own app: only starting or ending a call stays here
+            said = user_text.strip()
+            if _LIVE_START.match(said) or _LIVE_END.match(said):
+                async for s in self._run_tool(t0, "live_call", {"on": bool(_LIVE_START.match(said))}):
+                    yield s
+                return
+            self.history.append({"role": "user", "content": said})
+            async for s in self._generate(t0, said):
                 yield s
             return
         if self.pending and self.pending.choices:  # waiting on "which one?"
@@ -2492,7 +2517,11 @@ class Conversation:
             done, _ = await asyncio.wait({ask}, timeout=QUICK_S)
             if not done:
                 yield random.choice(HOLD_ON)          # no dead air while the brain thinks
-        text, _ = await ask
+        try:
+            text, _ = await asyncio.shield(ask)
+        except asyncio.CancelledError:                # you spoke over it: the answer still comes, a moment later
+            ask.add_done_callback(self._answer_after_barge_in)
+            raise
         self.metrics["llm_first_token"] = self.metrics["first_sentence"] = time.perf_counter() - t0
         sentences = [s for s in SENTENCE_SPLIT.split(speakable(text)) if s] or [text]
         if self.channel == "phone" or self.settings.get("io_mode") != "chat":
@@ -2503,6 +2532,16 @@ class Conversation:
         self._log("assistant", said)
         for sentence in sentences:
             yield sentence
+
+    def _answer_after_barge_in(self, task: "asyncio.Future") -> None:
+        if task.cancelled() or task.exception() is not None:
+            return
+        text = (task.result() or ("", None))[0]
+        if text:
+            self.history.append({"role": "assistant", "content": text})
+            self._log("assistant", text)
+            if self.say_later:
+                self.say_later(text)
 
     def _log(self, role: str, text: str) -> None:
         if not self.settings.get("save_conversations"):

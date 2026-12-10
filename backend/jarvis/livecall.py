@@ -105,13 +105,19 @@ def live_rules(name: str = "Spidey") -> str:
     ])
 
 
+def live_name() -> str:
+    """Who the voice says it is: LIVE_CALL_NAME in .env (e.g. your MausBot bot's name, "Jarvis"), else Spidey."""
+    name = os.environ.get("LIVE_CALL_NAME", "").strip()
+    return name if re.fullmatch(r"[A-Za-z][\w -]{0,30}", name) else "Spidey"
+
+
 def live_setup(model: str = LIVE_MODEL, voice: str = LIVE_VOICE) -> dict:
     """The session Gemini is locked to, whatever the page sends (BidiGenerateContentSetup)."""
     return {
         "model": f"models/{model}",
         "generationConfig": {"responseModalities": ["AUDIO"],
                              "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
-        "systemInstruction": {"parts": [{"text": live_rules()}]},
+        "systemInstruction": {"parts": [{"text": live_rules(live_name())}]},
         "tools": [{"functionDeclarations": [{
             "name": "delegate",
             "description": "Hands the user's request to the assistant that does the work: looking things up, using apps "

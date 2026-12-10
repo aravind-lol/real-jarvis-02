@@ -373,3 +373,205 @@ def test_team_status_and_live_job_updates(settings, monkeypatch):
     assert idle.startswith("Nothing's running right now, sir.") and "Jarvis, Relay" in idle
     assert events[0]["jobs"] == [{"bot": "Relay", "topic": "new replies", "state": "working", "seconds": 0}]
     assert events[-1]["jobs"] == []
+
+
+# ---------------------------------------------------------------- straight to MausBot, like its own app
+def test_brain_direct_sends_everything_to_mausbot(settings):
+    settings.update({"brain_direct": True, "io_mode": "chat"})
+    brain = FakeBrain(["It's 3 pm, sir.", "Opening it now, sir."])
+    conv = _conv(settings, brain)
+    assert say(conv, "what time is it") == "It's 3 pm, sir."
+    assert say(conv, "open notepad") == "Opening it now, sir."
+    assert brain.calls == ["what time is it", "open notepad"]      # Spidey's own rules no longer answer first
+
+
+def test_brain_direct_still_starts_and_ends_calls_here(settings):
+    settings.update({"brain_direct": True, "io_mode": "chat"})
+    calls = []
+
+    async def live(on):
+        calls.append(on)
+        return "Calling." if on else "Okay, call ended."
+    brain = FakeBrain()
+    conv = _conv(settings, brain)
+    conv.live_call = live
+    assert say(conv, "start a call") == "Calling." and say(conv, "hang up") == "Okay, call ended."
+    assert calls == [True, False] and brain.calls == []
+
+
+def test_mausbot_call_is_the_default():
+    from jarvis import config
+    d = config.SHIPPED_DEFAULTS
+    assert d["live_via"] == "mausbot" and d["voice_live"] is True and d["brain_direct"] is True
+    assert d["call_keys"] is True and d["listen_hotkey"] == "ctrl+alt+j"
+
+
+def _keys():
+    from jarvis.hotkey import CallKeys
+    seen = []
+    k = CallKeys(lambda down: seen.append(("talk", down)), lambda: seen.append(("toggle",)), held=None)
+    k._fire = lambda fn, *a: fn(*a)                       # run at once instead of on a thread
+    return k, seen
+
+
+DOWN, UP = 0x0100, 0x0101
+
+
+def test_ctrl_a_held_is_push_to_talk():
+    k, seen = _keys()
+    for msg, vk in [(DOWN, 0xA2), (DOWN, 0x41), (DOWN, 0x41), (DOWN, 0x41), (UP, 0x41), (UP, 0xA2)]:
+        k._on_key(msg, vk)                                # auto-repeat of A doesn't fire again
+    assert seen == [("talk", True), ("talk", False)]
+    k, seen = _keys()
+    for msg, vk in [(DOWN, 0xA2), (DOWN, 0x41), (UP, 0xA2), (UP, 0x41)]:
+        k._on_key(msg, vk)                                # letting go of Ctrl first also ends it, once
+    assert seen == [("talk", True), ("talk", False)]
+    k, seen = _keys()
+    for msg, vk in [(DOWN, 0x41), (UP, 0x41)]:
+        k._on_key(msg, vk)                                # plain A is just typing
+    assert seen == []
+
+
+def test_ctrl_then_windows_toggles_and_start_never_sees_it():
+    k, seen = _keys()
+    eaten = [k._on_key(m, v) for m, v in [(DOWN, 0xA2), (DOWN, 0x5B), (DOWN, 0x5B), (UP, 0x5B), (UP, 0xA2)]]
+    assert seen == [("toggle",)]
+    assert eaten == [False, True, True, True, False]       # Ctrl passes; the Windows key never reaches Windows
+    k, seen = _keys()
+    eaten = [k._on_key(m, v) for m, v in [(DOWN, 0x5B), (DOWN, 0xA2), (UP, 0xA2), (UP, 0x5B)]]
+    assert seen == [] and eaten == [False] * 4              # Windows first: left to Windows
+    k, seen = _keys()
+    eaten = [k._on_key(m, v) for m, v in [(DOWN, 0xA2), (DOWN, 0x5B), (DOWN, 0x44), (UP, 0x44), (UP, 0x5B), (UP, 0xA2)]]
+    assert seen == []                                       # Ctrl+Windows+D: not the toggle, and D isn't typed as Ctrl+D
+    assert eaten == [False, True, True, True, True, False]
+    k, seen = _keys()
+    assert [k._on_key(m, v) for m, v in [(DOWN, 0x5B), (UP, 0x5B)]] == [False, False]   # plain Windows key: untouched
+
+
+def test_call_keys_drive_mausbots_mute(monkeypatch):
+    import asyncio
+    from jarvis import server
+    pressed, events = [], []
+    monkeypatch.setattr(server, "_mausbot_call_script",
+                        lambda action, bot="": pressed.append(action) or {"on_call": True, "muted": action == "mute"})
+    monkeypatch.setattr(server.S, "engine", type("E", (), {"emit": lambda self, e: events.append(e)})(), raising=False)
+    monkeypatch.setattr(server.S, "mb_call_on", True, raising=False)
+
+    async def go():
+        server.S.loop = asyncio.get_running_loop()
+        server._on_call_talk(True)
+        await asyncio.sleep(0.2)
+        server._on_call_talk(False)
+        await asyncio.sleep(0.2)
+        server._on_call_toggle()
+        await asyncio.sleep(0.2)
+    asyncio.run(go())
+    assert pressed == ["unmute", "mute", "mutetoggle"]
+    assert [e.get("muted") for e in events] == [False, True, False]
+
+
+def test_call_feed_reads_mausbots_call(tmp_path):
+    import json, sqlite3
+    from jarvis.mausbot_feed import CallFeed, classify
+    T = "thread-j"
+    rows = [
+        (T, "user", "text", "what's the weather", json.dumps({"via": "call", "callId": "c1"})),
+        ("other", "bot", "text", "not this chat", "{}"),
+        (T, "bot", "activity", "", json.dumps({"tool": {"spoken": "checking the weather"}})),
+        (T, "bot", "text", "Sunny, sir, 24 degrees.", "{}"),
+        (T, "bot", "call", "Call with Jarvis 0:30", json.dumps({"call": {"callId": "c1"}})),
+        (T, "bot", "text", "a later chat reply, after the call", "{}"),
+    ]
+    got = [(e.kind, e.text) for e in classify(rows, T, on_call=False)]
+    assert got == [("heard", "what's the weather"), ("step", "checking the weather"),
+                   ("reply", "Sunny, sir, 24 degrees."), ("ended", "Call with Jarvis 0:30")]
+    assert classify([(T, "bot", "text", "plain chat", "{}")], T, on_call=False) == []   # no call: no captions
+
+    db = tmp_path / "messages.db"
+    con = sqlite3.connect(db)
+    con.execute("create table messages (thread_id, id, at, role, kind, text, json, search_text)")
+    con.execute("insert into messages values (?,?,?,?,?,?,?,?)", (T, "old", 0, "user", "text", "old call", json.dumps({"via": "call"}), ""))
+    con.commit()
+    (tmp_path / "bots.json").write_text(json.dumps([{"name": "Jarvis", "threadId": T}]), encoding="utf-8")
+    feed = CallFeed("Jarvis", db, tmp_path / "bots.json")
+    assert feed.poll(False) == []                       # starts from now: the old call isn't replayed
+    con.execute("insert into messages values (?,?,?,?,?,?,?,?)", (T, "new", 1, "user", "text", "hello", json.dumps({"via": "call"}), ""))
+    con.commit()
+    assert [(e.kind, e.text) for e in feed.poll(False)] == [("heard", "hello")]
+    feed.close(); con.close()
+
+
+def test_call_keys_only_during_a_call_and_never_eat_the_kill_chord():
+    from jarvis.hotkey import CallKeys
+    seen, on = [], [False]
+    k = CallKeys(lambda d: seen.append(("talk", d)), lambda: seen.append(("toggle",)), lambda: on[0], held=None)
+    k._fire = lambda fn, *a: fn(*a)
+    ev = [(DOWN, 0xA2), (DOWN, 0x41), (UP, 0x41), (DOWN, 0x5B), (UP, 0x5B), (UP, 0xA2)]
+    assert [k._on_key(m, v) for m, v in ev] == [False] * 6 and seen == []   # no call: every key is left alone
+    on[0] = True
+    eaten = [k._on_key(m, v) for m, v in [(DOWN, 0xA2), (DOWN, 0x5B), (DOWN, 0xA4), (DOWN, 0x08), (UP, 0x08),
+                                          (UP, 0xA4), (UP, 0x5B), (UP, 0xA2)]]
+    assert eaten[2:6] == [False] * 4                       # Alt and Backspace (the kill chord) always pass
+
+
+def test_lost_ctrl_key_up_is_recovered():
+    from jarvis.hotkey import CallKeys
+    seen, phys = [], {0x11: False, 0x5B: False, 0x5C: False, 0x10: False, 0x12: False}
+    k = CallKeys(lambda d: seen.append(("talk", d)), lambda: seen.append(("toggle",)), held=lambda vk: phys.get(vk, False))
+    k._fire = lambda fn, *a: fn(*a)
+    k._on_key(DOWN, 0xA2)                                  # Ctrl down ... its key-up goes to the secure desktop
+    assert k._on_key(DOWN, 0x5B) is False                  # a plain Windows press later isn't swallowed (Start opens)
+    k._on_key(UP, 0x5B)
+    k._on_key(DOWN, 0x41)
+    assert seen == []                                      # and plain A isn't push-to-talk
+
+
+def test_mausbot_call_lifecycle(monkeypatch):
+    import asyncio
+    import threading
+    from jarvis import server
+    from jarvis.mausbot_feed import CallEvent
+
+    class Eng:
+        def __init__(self):
+            self.events, self.say_hook = [], None
+        def emit(self, e): self.events.append(e)
+        def stop_listening(self): pass
+
+    class Gate:
+        killed = threading.Event()
+
+    replies, pressed = [], []
+    monkeypatch.setattr(server, "_mausbot_call_script", lambda a, bot="": pressed.append(a) or replies.pop(0))
+    for k, v in {"engine": Eng(), "gate": Gate(), "live": None, "mb_call_on": False, "mb_muted": False,
+                 "mb_call_pending": False, "mb_call_watch": None}.items():
+        monkeypatch.setattr(server.S, k, v, raising=False)
+
+    async def go():
+        server.S.loop = asyncio.get_running_loop()
+        # the helper itself failed: unknown, so counted as on (the next press hangs up)
+        replies.append({"on_call": False, "error": "MausBot's window didn't answer in time"})
+        await server._mausbot_call(True)
+        assert server.S.mb_call_on is True
+        server.S.mb_call_watch.cancel()
+        # a failed check while on doesn't end it; MausBot really saying "no call" does, after the hang-up
+        replies.append({"on_call": False, "running": True, "muted": False})
+        assert await server._mausbot_call(False) == "Call ended, sir."
+        assert server.S.mb_call_on is False
+        # no call button: that one really is off
+        replies.append({"on_call": False, "running": True, "error": "no 'Live call with Jarvis' button: open the Jarvis chat"})
+        await server._mausbot_call(True)
+        assert server.S.mb_call_on is False
+        # kill switch: no new call, no key presses
+        server.S.gate.killed.set()
+        assert "kill switch" in await server._mausbot_call(True)
+        server.S.mb_call_on = True
+        assert server._call_keys_active() is False
+        server.S.gate.killed.clear()
+        # the call record ends it and the window goes back
+        replies.append({"on_call": False, "running": True})
+        server._on_call_event(CallEvent("ended"))
+        await asyncio.sleep(0.1)
+        assert server.S.mb_call_on is False and server.S.engine.say_hook is None
+    asyncio.run(go())
+    assert pressed == ["start", "end", "start", "state"]

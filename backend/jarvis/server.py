@@ -25,7 +25,7 @@ from .audio import list_devices
 from .browser import EdgeController
 from .audit import Audit
 from .gate import Action, Decision, Gate
-from .hotkey import GlobalHotkey, KillSwitch
+from .hotkey import CallKeys, GlobalHotkey, KillSwitch
 from .components import (LazyTTS, LazyWhisperSTT, SileroVAD, SmartTurn, WakeWord, WhisperSTT,
                           available_voices)
 from .cloud import CloudSTT, CloudTTS, groq_key
@@ -35,6 +35,8 @@ from .engine import Engine
 from .livecall import LiveCall, gemini_key, live_token
 from .mausbot import MausBot, bot_names, team_from_env
 from .mausbot_app import MausBotApp
+from .mausbot_call import CallDriver
+from .mausbot_feed import CallFeed
 from .telephony.manager import TelephonyManager
 from .tools import Reminders, ToolBox, ToolResult
 
@@ -127,6 +129,9 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
     S.tel = TelephonyManager(settings, S.brain, stt, tts, vad_factory, S.engine.emit, tools=tools)
     S.live = None
     S.engine.live_call = _live_switch
+    S.mb_call_on = False
+    S.mb_call_pending = False
+    S.engine.live_state = lambda: S.live is not None or S.mb_call_on or S.mb_call_pending
     S.mausbot_app = None
     if mic_factory is None:                         # the real thing keeps one long-lived MausBot thread across restarts
         S.mausbot_app = MausBotApp(url=getattr(S.brain, "url", None), log_file=DATA_DIR / "mausbot-launch.log",
@@ -134,6 +139,7 @@ def build(settings: Settings, mic_factory=None, speaker_factory=None, brain=None
         if isinstance(S.brain, MausBot):
             S.brain.wake = S.mausbot_app.ensure      # MausBot closed mid-session: the next request starts it again
         S.engine.show_brain = S.engine.conversation.show_brain = S.mausbot_app.show   # approvals: up comes its window
+        S.engine.mausbot_ready = lambda: S.mausbot_app.state in ("ready", "starting")
         S.engine.team = S.engine.conversation.team = team_from_env()     # the other bots Spidey coordinates
         S.engine.team_names = S.engine.conversation.team_names = bot_names()
         for member in S.engine.team.values():
@@ -208,19 +214,37 @@ async def lifespan(app: FastAPI):
         def on_kill_chord() -> None:                       # runs on the hotkey thread
             S.gate.kill()                                  # first: the latch never waits for the event loop
             loop.call_soon_threadsafe(S.engine.kill)
+            if getattr(S, "mb_call_on", False):          # and MausBot's call stops listening too
+                asyncio.run_coroutine_threadsafe(_call_mute("mute"), loop)
         S.kill_switch = KillSwitch(S.settings.get("kill_hotkey") or KillSwitch.DEFAULT, on_kill_chord).start()
         S.engine.emit({"type": "kill_hotkey", "combo": S.kill_switch.active, "error": S.kill_switch.error,
                        "fallback": S.kill_switch.fallback_used})
+    S.call_keys = None
+    if S.settings.get("call_keys") and sys.platform == "win32" and not getattr(S, "no_hotkey", False):
+        S.call_keys = CallKeys(_on_call_talk, _on_call_toggle, _call_keys_active).start()
+        S.engine.emit({"type": "call_keys", "active": S.call_keys.active, "error": S.call_keys.error})
     if getattr(S, "real_audio", False):
         threading.Thread(target=_warm_voice, daemon=True, name="voice-warm").start()
     if getattr(S, "mausbot_app", None) is not None:
         S.mausbot_app.start_background("Spidey started")    # the brain comes up in the background with Spidey
+    if S.settings.get("live_via") == "mausbot" and sys.platform == "win32" and not getattr(S, "no_hotkey", False):
+        S.mb_adopt = asyncio.get_running_loop().create_task(_adopt_mausbot_call())
+        S.mb_feed_task = asyncio.get_running_loop().create_task(_call_feed_loop())
     yield
     _live_end()
     if getattr(S, "hotkey", None):
         S.hotkey.stop()
     if getattr(S, "kill_switch", None):
         S.kill_switch.stop()
+    if getattr(S, "call_keys", None):
+        S.call_keys.stop()
+    for name in ("mb_feed_task", "mb_call_watch", "mb_adopt"):
+        task = getattr(S, name, None)
+        if task is not None:
+            task.cancel()
+    if getattr(S, "mb_driver", None) is not None:
+        await asyncio.to_thread(S.mb_driver.run, "restore", 8)   # MausBot's window back as it was, call or not
+        S.mb_driver.close()
     await S.tel.stop()
     if getattr(S.engine.tools, "tv", None) is not None:
         await asyncio.to_thread(S.engine.tools.tv.off)    # no TV left playing on top of everything after JARVIS stops
@@ -331,7 +355,9 @@ async def overlay():
     playing = await asyncio.to_thread(edge.is_playing) if edge is not None else False
     tv = getattr(S.engine.tools, "tv", None) if S.engine.tools else None
     tv_on = bool(tv is not None and tv.hwnd and tv.window())      # cheap: only the remembered window is checked
-    return {"cloud": brain, "live": getattr(S, "live", None) is not None,
+    return {"cloud": brain, "live": getattr(S, "live", None) is not None or bool(getattr(S, "mb_call_on", False)),
+            "live_name": os.environ.get("LIVE_CALL_NAME") or "Jarvis",
+            "live_muted": bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False)),
             "io_mode": "voice" if S.engine.voice_on() else "chat",
             "killed": S.gate.killed.is_set(), "kill_hotkey": getattr(getattr(S, "kill_switch", None), "active", None),
             "looking": _looking(), "screen_reading": S.settings.get("screen_reading") is not False,
@@ -1013,8 +1039,197 @@ async def _live_handle(text: str) -> str:
     return reply
 
 
+CALL_SCRIPT = Path(__file__).with_name("mausbot_call.ps1")
+
+
+def _mausbot_call_script(action: str, bot: str = "") -> dict:
+    """Presses MausBot's own call buttons ('Live call with <bot>', 'Hang up', 'Mute') or reads the call's state,
+    through one mausbot_call.ps1 kept running, so a press doesn't wait for PowerShell to start."""
+    bot = bot or os.environ.get("LIVE_CALL_NAME") or "Jarvis"
+    driver = getattr(S, "mb_driver", None)
+    if driver is None or driver.bot != bot:
+        if driver is not None:
+            driver.close()
+        driver = S.mb_driver = CallDriver(bot, CALL_SCRIPT)
+    return driver.run(action)
+
+
+def _driver_failed(out: dict) -> bool:
+    """The helper itself failed (timed out, crashed, bad reply): it says nothing about the call."""
+    return bool(out.get("error")) and "running" not in out
+
+
+def _killed() -> bool:
+    return bool(getattr(S, "gate", None) and S.gate.killed.is_set())
+
+
+async def _mausbot_call(on: bool) -> str:
+    """MausBot's own Live call, started or ended from Spidey. Its window sits in a corner strip during the call."""
+    if on and _killed():
+        return "Everything is paused (the kill switch), sir. Say \"resume\" first."
+    if on:
+        if getattr(S, "mb_call_pending", False) or getattr(S, "mb_call_on", False):
+            return ""                               # already starting / on
+        S.mb_call_pending = True
+        S.engine.stop_listening()                   # MausBot takes the microphone
+        S.engine.emit({"type": "live", "on": True, "pending": True})   # shown at once; confirmed just below
+    try:
+        out = await asyncio.to_thread(_mausbot_call_script, "start" if on else "end")
+    finally:
+        if on:
+            S.mb_call_pending = False
+    err = str(out.get("error", ""))
+    if _driver_failed(out):
+        S.mb_call_on = True                         # unknown: count it as on, so the next press hangs up, and let
+                                                    # the watcher and the call record settle it
+    else:
+        S.mb_call_on = bool(out.get("on_call"))
+        if on and not S.mb_call_on and out.get("running") and "no 'Live call with" not in err:
+            S.mb_call_on = True                     # pressed but not confirmed in time: same as above
+    S.mb_muted = bool(out.get("muted")) if S.mb_call_on else False
+    _sync_call_hook()
+    S.engine.emit({"type": "live", "on": S.mb_call_on, "muted": S.mb_muted})
+    if S.mb_call_on and (getattr(S, "mb_call_watch", None) is None or S.mb_call_watch.done()):
+        S.mb_call_watch = asyncio.get_running_loop().create_task(_watch_mausbot_call())
+    if err:
+        S.engine.emit({"type": "error", "message": f"MausBot call: {err}"})
+        return f"I couldn't {'start' if on else 'end'} the call in MausBot, sir: {err}."
+    return "" if on else "Call ended, sir."
+
+
+async def _call_mute(action: str) -> None:
+    """Mute, unmute or flip MausBot's microphone on the call, and keep Spidey's view of it in step."""
+    out = await asyncio.to_thread(_mausbot_call_script, action)
+    if out.get("error"):
+        S.engine.emit({"type": "error", "message": f"MausBot call: {out['error']}"})
+        return
+    S.mb_muted = bool(out.get("muted"))
+    S.engine.emit({"type": "live", "on": S.mb_call_on, "muted": S.mb_muted})
+
+
+def _call_keys_active() -> bool:
+    """Ctrl+A and Ctrl+Windows only do anything while MausBot's call is on (and the kill switch isn't)."""
+    return bool(getattr(S, "mb_call_on", False)) and not _killed()
+
+
+def _run_now(coro) -> None:
+    """From the call keys' worker thread: run on the loop and wait, so presses are pressed in the order made."""
+    try:
+        asyncio.run_coroutine_threadsafe(coro, S.loop).result(timeout=15)
+    except Exception:                               # noqa: BLE001 — a slow or failed press mustn't stall the keys
+        pass
+
+
+def _on_call_talk(down: bool) -> None:
+    """Ctrl+A held / let go: MausBot's mic unmuted while held, muted when let go. A let-go always mutes, even if
+    the call state changed meanwhile, so the mic is never left open."""
+    if down and not _call_keys_active():
+        return
+    if not down and not getattr(S, "mb_call_on", False):
+        return
+    _run_now(_call_mute("unmute" if down else "mute"))
+
+
+def _on_call_toggle() -> None:
+    """Ctrl, then Windows: silently mutes or unmutes MausBot's call."""
+    if _call_keys_active():
+        _run_now(_call_mute("mutetoggle"))
+
+
+def _sync_call_hook() -> None:
+    """Keeps Spidey in step with MausBot's call: while it's on, Spidey's unprompted lines show as bubbles."""
+    if getattr(S, "mb_call_on", False):
+        S.engine.say_hook = lambda text: S.engine.emit({"type": "call_note", "text": text}) or True
+    elif S.live is None:
+        S.engine.say_hook = None
+
+
+async def _adopt_mausbot_call() -> None:
+    """At start-up: a MausBot call that is already on (started in MausBot, or before Spidey restarted) is picked up,
+    so the hotkey's next press hangs it up and the pill shows it."""
+    out = await asyncio.to_thread(_mausbot_call_script, "state")
+    if out.get("on_call") and not getattr(S, "mb_call_on", False):
+        _call_on_now(bool(out.get("muted")))
+
+
+def _call_on_now(muted: bool = False) -> None:
+    S.mb_call_on, S.mb_muted = True, muted
+    S.engine.stop_listening()
+    _sync_call_hook()
+    S.engine.emit({"type": "live", "on": True, "muted": muted})
+    if getattr(S, "mb_call_watch", None) is None or S.mb_call_watch.done():
+        S.mb_call_watch = asyncio.get_running_loop().create_task(_watch_mausbot_call())
+
+
+def _call_off_now() -> None:
+    if getattr(S, "mb_call_on", False):
+        S.mb_call_on = S.mb_muted = False
+        _sync_call_hook()
+        S.engine.emit({"type": "live", "on": False})
+    S.loop.run_in_executor(None, _mausbot_call_script, "state")   # puts MausBot's window back as it was
+
+
+async def _call_feed_loop() -> None:
+    """MausBot's call followed through its message store: captions over Spidey as it goes, a call started in
+    MausBot itself picked up, and the end noticed the moment MausBot saves the call record."""
+    feed = S.mb_feed = CallFeed(os.environ.get("LIVE_CALL_NAME") or "Jarvis")
+    try:
+        while True:
+            await asyncio.sleep(0.15)                 # a tiny indexed query: captions within 0.15 s
+            try:
+                events = await asyncio.to_thread(feed.poll, bool(getattr(S, "mb_call_on", False)))
+                for ev in _coalesce(events):
+                    _on_call_event(ev)
+            except Exception as exc:                  # noqa: BLE001 — captions must outlive one bad row
+                S.engine.emit({"type": "error", "message": f"Call captions: {type(exc).__name__}: {exc}"})
+    finally:
+        feed.close()
+
+
+def _coalesce(events: list) -> list:
+    """One poll's events: all you said and the call's end kept; of the bot's steps only the last, and none once an
+    answer is in the same batch (an answer is never replaced by a step)."""
+    out = [e for e in events if e.kind in ("heard", "reply", "ended")]
+    if not any(e.kind == "reply" for e in events):
+        steps = [e for e in events if e.kind == "step"]
+        if steps:
+            out.append(steps[-1])
+    order = {id(e): i for i, e in enumerate(events)}
+    return sorted(out, key=lambda e: order[id(e)])
+
+
+def _on_call_event(ev) -> None:
+    name = os.environ.get("LIVE_CALL_NAME") or "Jarvis"
+    if ev.kind == "ended":
+        _call_off_now()
+        return
+    if ev.kind == "heard" and not getattr(S, "mb_call_on", False):   # a call started in MausBot itself
+        _call_on_now()
+    who = {"heard": "you", "reply": name, "step": "step"}[ev.kind]
+    S.engine.emit({"type": "call_caption", "who": who, "text": ev.text[:1200]})
+
+
+async def _watch_mausbot_call() -> None:
+    """Notices a call you ended (or muted) in MausBot itself. Only real answers from MausBot's window count: a
+    failed check says nothing about the call."""
+    misses = 0
+    while getattr(S, "mb_call_on", False):
+        await asyncio.sleep(5)
+        out = await asyncio.to_thread(_mausbot_call_script, "state")
+        if _driver_failed(out) or not getattr(S, "mb_call_on", False):
+            continue
+        misses = 0 if out.get("on_call") else misses + 1
+        if out.get("on_call") and bool(out.get("muted")) != getattr(S, "mb_muted", False):
+            S.mb_muted = bool(out.get("muted"))     # muted or unmuted in MausBot itself
+            S.engine.emit({"type": "live", "on": True, "muted": S.mb_muted})
+        if misses >= 3:                             # off for three checks in a row: you hung up in MausBot
+            _call_off_now()
+
+
 async def _live_switch(on: bool) -> str:
     """Start or end a call ("start a call", "hang up"): what Spidey says about it."""
+    if S.settings.get("live_via") == "mausbot":
+        return await _mausbot_call(on)
     if not on:
         if S.live is None:
             return "We're not on a call."
@@ -1093,13 +1308,42 @@ async def call_page():
 
 @app.post("/api/live/start", dependencies=[Depends(auth)])
 async def live_start():
-    return {"say": await _live_switch(True), "on": S.live is not None}
+    say = await _live_switch(True)
+    return {"say": say, "on": S.live is not None or bool(getattr(S, "mb_call_on", False))}
 
 
 @app.post("/api/live/end", dependencies=[Depends(auth)])
 async def live_end():
-    _live_end()
+    if S.settings.get("live_via") == "mausbot":
+        await _live_switch(False)
+    else:
+        _live_end()
     return {"on": False}
+
+
+@app.get("/api/call", dependencies=[Depends(auth)])
+async def call_state():
+    """The call as the dashboard shows it: on, still connecting, muted, and with whom."""
+    return {"on": S.live is not None or bool(getattr(S, "mb_call_on", False)),
+            "pending": bool(getattr(S, "mb_call_pending", False)),
+            "muted": bool(getattr(S, "mb_call_on", False) and getattr(S, "mb_muted", False)),
+            "name": os.environ.get("LIVE_CALL_NAME") or "Jarvis", "via": S.settings.get("live_via") or "spidey"}
+
+
+class MuteBody(BaseModel):
+    action: str = "toggle"
+
+
+@app.post("/api/live/mute", dependencies=[Depends(auth)])
+async def live_mute(body: MuteBody):
+    """Mute, unmute or flip MausBot's call microphone (the dashboard's button; the same as Ctrl+Windows)."""
+    action = {"mute": "mute", "unmute": "unmute", "toggle": "mutetoggle"}.get(body.action)
+    if action is None:
+        raise HTTPException(400, "action is mute, unmute or toggle")
+    if not getattr(S, "mb_call_on", False) or _killed():
+        return {"on": bool(getattr(S, "mb_call_on", False)), "muted": False, "done": False}
+    await _call_mute(action)
+    return {"on": True, "muted": bool(getattr(S, "mb_muted", False)), "done": True}
 
 
 @app.post("/api/live/token", dependencies=[Depends(auth)])

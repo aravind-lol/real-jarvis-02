@@ -19,6 +19,9 @@ from jarvis.interfaces import Transcript  # noqa: E402
 from jarvis.mausbot import Reply  # noqa: E402
 
 _config.DEFAULTS["insecure_no_token"] = True   # the API's empty-token mode exists for the test suite only
+_config.SHIPPED_DEFAULTS = dict(_config.DEFAULTS)   # what users get, for the tests that check it
+# Tests run Spidey on its own: no MausBot call buttons pressed, no keyboard hook, Spidey's command rules on.
+_config.DEFAULTS.update({"brain_direct": False, "voice_live": False, "live_via": "spidey", "call_keys": False})
 
 
 class FakeBrain:
