@@ -59,7 +59,7 @@ var micCtx=null,outCtx=null,analyser=null,stream=null,node=null,playing=new Set(
 var pcm=new Int16Array(1600),filled=0,scope=new Uint8Array(256);
 var connecting=true,level=0,muted=false,working=false;
 var heard='',heardAt=0,shownHeard='',heardThisTurn=false,said='',saidDone=false,speaking=false,spokeAt=0,turnDone=true;
-var heldCalls=[],heldQuiet=null,heldLimit=null,cancelled=new Set(),waiting={};
+var heldCalls=[],heldQuiet=null,heldLimit=null,cancelled=new Set(),pending=new Set(),waiting=Object.create(null);
 var callsAfterHandle=new Set(),unknownCalls=new Set();  // tool calls a session resumed with an older handle has never seen
 var outbox=[],events=[],delivered=0,flushing=false,heldWords=[],holdTimer=null;
 
@@ -83,7 +83,7 @@ function b64(buf){return btoa(String.fromCharCode.apply(null,new Uint8Array(buf)
 async function start(text){
   var g=++gen;on=true;connecting=true;joined=false;first=text;startedAt=Date.now();
   handle=null;retries=0;filled=0;working=false;speaking=false;turnDone=true;
-  heard=shownHeard=said='';heardThisTurn=false;heldCalls=[];cancelled.clear();waiting={};callsAfterHandle.clear();unknownCalls.clear();
+  heard=shownHeard=said='';heardThisTurn=false;heldCalls=[];cancelled.clear();pending.clear();waiting=Object.create(null);callsAfterHandle.clear();unknownCalls.clear();
   outbox=[];events=[];delivered=0;heldWords=[];
   try{
     var mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
@@ -114,6 +114,7 @@ async function connect(fresh){
   s.binaryType='arraybuffer';ws=s;
   s.onopen=function(){s.send(JSON.stringify({setup:{model:sess.model,sessionResumption:handle?{handle:handle}:{}}}))};
   s.onmessage=function(e){
+    if(ws!==s||g!==gen)return;
     var m;try{m=JSON.parse(typeof e.data==='string'?e.data:new TextDecoder().decode(e.data))}catch(x){return}
     if(m.setupComplete!==undefined&&!up){
       up=true;ready=true;connecting=false;
@@ -145,14 +146,17 @@ function onMessage(m){
     if(h){
       if(!heard)heardAt=now();
       heard+=h;
-      if(heard.trim()&&!holdTimer)holdTimer=setTimeout(releaseHeld,HOLD_WHILE_HEARD_MS);
+      if(heard.trim()){
+        if(holdTimer)clearTimeout(holdTimer);
+        holdTimer=setTimeout(releaseHeld,HOLD_WHILE_HEARD_MS);
+      }
       if(heldCalls.length)releaseWhenQuiet();
     }
     ((c.modelTurn&&c.modelTurn.parts)||[]).forEach(function(p){
       var d=p.inlineData;
       if(!d||!d.data||String(d.mimeType).indexOf('audio/')!==0)return;
-      finishHeardUnlessHeld();turnDone=false;play(d.data);
       if(!speaking){speaking=true;spokeAt=now()}
+      finishHeardUnlessHeld();turnDone=false;play(d.data);
     });
     var o=c.outputTranscription&&c.outputTranscription.text;
     if(o){finishHeardUnlessHeld();if(saidDone){said='';saidDone=false}said+=o}
@@ -162,8 +166,8 @@ function onMessage(m){
   }
   var gone=(m.toolCallCancellation&&m.toolCallCancellation.ids)||[];
   if(gone.length){
-    gone.forEach(function(id){cancelled.add(id);callsAfterHandle.delete(id)});
-    heldCalls=heldCalls.filter(function(call){return !cancelled.has(call.id||'')});
+    gone.forEach(function(id){cancelTool(id,true)});
+    heldCalls=heldCalls.filter(function(call){return !cancelled.has(relayId(call.id))});
     if(!heldCalls.length)clearHeldTimers();
   }
   var calls=(m.toolCall&&m.toolCall.functionCalls)||[];
@@ -196,16 +200,30 @@ function releaseCalls(){
 }
 
 function runToolCall(call){
-  var id=call.id||'',name=call.name||'',ep=epoch,g=gen;
+  var rawId=call.id||'',id=relayId(rawId),name=call.name||'',ep=epoch,g=gen;
+  if(!id||cancelled.has(id))return;
   var answer=name==='delegate'?delegate(id):Promise.resolve('There is no tool named '+name+'.');
   answer.then(function(text){
     if(g!==gen||cancelled.has(id))return;
-    send2({tool:{id:id,name:name,text:text,epoch:ep}});
+    send2({delegationId:id,tool:{id:rawId,name:name,text:text,epoch:ep}});
   });
 }
 
-function delegate(callId){
-  var id=String(callId).replace(/[^\w.:-]/g,'').slice(0,120)||('d'+Date.now());
+function relayId(id){return typeof id==='string'?id.slice(0,120):''}
+
+function cancelTool(rawId,report){
+  var id=relayId(rawId);
+  if(!id||cancelled.has(id))return;
+  cancelled.add(id);callsAfterHandle.delete(rawId);
+  pending.delete(id);working=pending.size>0;
+  if(waiting[id]){var resolve=waiting[id];delete waiting[id];resolve(null)}
+  heldWords=heldWords.filter(function(word){return word.delegationId!==id});
+  outbox=outbox.filter(function(message){return message.delegationId!==id});
+  if(report)relay({type:'cancel',id:id});
+}
+
+function delegate(id){
+  pending.add(id);
   working=true;
   var answer=new Promise(function(resolve){
     var timer=setTimeout(function(){delete waiting[id];resolve(null)},DELEGATE_ANSWER_MS);
@@ -254,20 +272,28 @@ function apply(answer){
   (answer.commands||[]).forEach(function(command){
     if(!on)return;
     if(command.type==='close'){waitOff=true;return stop()}
-    if(command.kind!=='thinking')working=false;
-    var waiter=command.delegationId&&waiting[command.delegationId];
-    if(waiter){delete waiting[command.delegationId];return waiter(command.content)}
+    var id=command.delegationId;
+    if(command.type==='superseded')return cancelTool(id,false);
+    if(id&&cancelled.has(id))return;
+    if(command.kind!=='thinking'){
+      pending.delete(id);working=pending.size>0;
+    }
+    // Only the first working note acts as a tool receipt, never a later progress note.
+    var waiter=id&&waiting[id];
+    if(waiter){delete waiting[id];return waiter(command.content)}
     // A status note is for the voice to know, not to read out.
-    if(command.kind==='thinking')tell(command.content,false);
-    else if(holdTimer)heldWords.push(command.content);
-    else tell(command.content,true);
+    if(command.kind==='thinking')tell(command.content,false,id);
+    else if(holdTimer)heldWords.push(command);
+    else tell(command.content,true,id);
   });
 }
 // Without turnComplete the words join the context and Gemini does not answer them.
-function tell(text,aloud){send2({clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+text}]}],turnComplete:aloud}})}
+function tell(text,aloud,id){send2({delegationId:id,clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+text}]}],turnComplete:aloud}})}
 function releaseHeld(){
   if(holdTimer)clearTimeout(holdTimer);holdTimer=null;
-  heldWords.splice(0).forEach(function(text){tell(text,true)});
+  heldWords.splice(0).forEach(function(command){
+    if(!cancelled.has(command.delegationId))tell(command.content,true,command.delegationId);
+  });
 }
 
 // Sent now, or kept for the next connection; words for the voice wait until Jarvis stops speaking, since they would cut him off.
@@ -275,7 +301,7 @@ function send2(m){outbox.push(m);flush()}
 // A session that never saw a tool call (started anew, or resumed from before it) takes its answer as an update instead.
 function wire(m){
   var t=m.tool;
-  if(!t)return m;
+  if(!t)return {clientContent:m.clientContent};
   return t.epoch===epoch&&!unknownCalls.has(t.id)?{toolResponse:{functionResponses:[{id:t.id,name:t.name,response:{result:t.text,scheduling:'WHEN_IDLE'}}]}}
     :{clientContent:{turns:[{role:'user',parts:[{text:PREFIX+' '+t.text}]}],turnComplete:true}};
 }
@@ -319,7 +345,7 @@ function fail(e){console.error('live call',e);waitOff=true;post('/live/failed',{
 function stop(){
   on=false;gen++;ready=false;speaking=false;working=false;level=0;
   clearHeldTimers();if(holdTimer)clearTimeout(holdTimer);holdTimer=null;
-  Object.keys(waiting).forEach(function(id){waiting[id](null)});waiting={};
+  Object.keys(waiting).forEach(function(id){waiting[id](null)});waiting=Object.create(null);pending.clear();
   if(ws){try{ws.close(1000)}catch(e){}}ws=null;
   hush();
   if(node)node.disconnect();node=null;
